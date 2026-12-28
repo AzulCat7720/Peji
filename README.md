@@ -2,7 +2,7 @@
 A fast Linux image viewer in Rust with full SVG rendering, multilingual OCR text selection, and complete metadata editing.
 
 >项目建设中...
-
+>
 >Project under construction...
-
+>
 >プロジェクトは進行中…
