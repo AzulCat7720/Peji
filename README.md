@@ -7,7 +7,7 @@ A fast Linux image viewer in Rust with full SVG rendering, multilingual OCR text
 >
 >プロジェクトは進行中…
 
-![Uploading Peji_01.svg…]()
+<img width="300" height="114" alt="Peji_01" src="https://github.com/user-attachments/assets/34fdb369-02b7-4e44-a4b8-84e14483b7c1" />
 <?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" data-vc-generated-classes="cls:5" viewBox="0 0 1640 624">
   <defs>
