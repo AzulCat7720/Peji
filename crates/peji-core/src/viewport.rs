@@ -209,6 +209,19 @@ impl Viewport {
         self.pan = ViewPoint::default();
     }
 
+    /// Set an absolute zoom scale, centered in the view. Rotation is kept.
+    /// The scale is clamped to [`MIN_SCALE`]..=[`MAX_SCALE`].
+    ///
+    /// Returns `false` for non-finite or non-positive scales.
+    pub fn zoom_to(&mut self, scale: f64) -> bool {
+        if !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        self.scale = scale.clamp(MIN_SCALE, MAX_SCALE);
+        self.pan = ViewPoint::default();
+        true
+    }
+
     /// Multiply the current scale by `factor`, keeping the view-local point
     /// `anchor` fixed over the same document point.
     ///
@@ -273,6 +286,7 @@ impl Viewport {
                 self.actual_size();
                 true
             }
+            Command::ZoomTo { scale } => self.zoom_to(scale),
             Command::FitToWindow => self.fit(doc_size, view_size),
             Command::Rotate { degrees } => self.rotate(degrees),
             Command::Pan { dx, dy } => self.pan_by(dx, dy),
@@ -546,6 +560,24 @@ mod tests {
         assert_eq!(vp.pan(), ViewPoint::default());
 
         assert!(!vp.apply_command(Command::Quit, doc_size, view_size));
+    }
+
+    #[test]
+    fn zoom_to_sets_absolute_scale_centers_and_clamps() {
+        let doc_size = DocSize::new(400.0, 200.0);
+        let view_size = DocSize::new(800.0, 600.0);
+        let mut vp = Viewport::new();
+        assert!(vp.fit(doc_size, view_size));
+        assert!(vp.pan_by(30.0, -12.0));
+
+        assert!(vp.apply_command(Command::ZoomTo { scale: 2.4 }, doc_size, view_size));
+        assert_close(vp.scale(), 2.4);
+        assert_eq!(vp.pan(), ViewPoint::default());
+
+        assert!(vp.zoom_to(1_000.0));
+        assert_close(vp.scale(), MAX_SCALE);
+        assert!(!vp.zoom_to(0.0));
+        assert!(!vp.zoom_to(f64::NAN));
     }
 
     #[test]

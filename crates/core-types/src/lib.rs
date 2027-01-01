@@ -233,6 +233,10 @@ pub enum Command {
     },
     /// Reset zoom to 1:1 actual size.
     ActualSize,
+    /// Set an absolute zoom scale (clamped by the viewport), centered in the view.
+    ZoomTo {
+        scale: f64,
+    },
     FitToWindow,
     /// Rotate clockwise by `degrees`, snapped to 90-degree steps.
     Rotate {
