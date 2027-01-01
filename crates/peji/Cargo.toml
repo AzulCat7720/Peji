@@ -1,0 +1,9 @@
+[package]
+name = "peji"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Latest stable eframe release line, pinned exactly for reproducible skeleton builds.
+eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
