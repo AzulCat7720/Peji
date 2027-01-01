@@ -6,7 +6,7 @@ Peji 是面向 **Windows + Linux + macOS 三端**的 Rust 图片查看器（其�
 
 ## 当前策略：轻量端优先
 
-- 先打通纯 Rust / 跨平台核心体验：常见位图、`resvg` 静态 SVG、基础 PDF、内嵌 `:` 命令栏、只读元数据与非破坏 `.xmp` 边车。
+- 先打通纯 Rust / 跨平台核心体验：常见位图、`resvg` 静态 SVG、基础 PDF、内嵌 `/` 命令栏、只读元数据与非破坏 `.xmp` 边车。
 - 重型能力（WebKitGTK/WebView2、CAD 桥接、OCR、外部 `peji-ctl`、全量元数据写回）通过 Cargo feature flag 隔离并延后，触发条件见 backlog。
 - 架构红线：UI 壳层极薄，交互内核在无 UI 依赖的 `peji-core`；统一 `Command` 总线；`DocSpace` 为唯一坐标真值。
 
@@ -20,9 +20,16 @@ Peji 是面向 **Windows + Linux + macOS 三端**的 Rust 图片查看器（其�
 
 - Tier 1 位图查看（PNG/JPEG/WebP 等）：打开、显示、目录遍历切换。
 - `peji-core` 视口缩放 / 平移 / 旋转，鼠标与快捷键统一翻译为 `Command`。
-- 底部内嵌 `:` 命令栏（`:zoom`、`:fit`、`:rot`、`:next`、`:meta`）。
+- 底部内嵌 `:` 命令栏（`:zoom`、`:fit`、`:rot`、`:next`、`:meta`；v0.1.x 将把触发键改为 `/`）。
 - 基础只读元数据侧边栏。
 - Win + Linux 可编译运行，macOS 通过 CI 编译/测试验证（未经实机测试）；CI 三端检查。
+
+## v0.1.x：命令体验打磨（规划/待办，排在 v0.2 之前或与之并行）
+
+- 命令栏改为类 Linux 终端体验：等宽字体输入条、`Ctrl+A` / `Ctrl+E` / `Ctrl+U` / `Ctrl+W` 等终端编辑键、上下键历史、`Tab` 补全（候选列在输入条上方）、执行结果回显（如 `/zoom 2` 回显 `zoom: 200%`）、报错红字一行不弹窗。
+- 触发键从 `:` 改为只保留 `/`（不保留 `:` 兼容）；命令风格改为终端式参数，如 `/zoom 2.4`、`/goto 42`、`/open <路径>`，解析时需区分触发符 `/` 与路径中的 `/`。
+- 键位自定义：先做配置文件（Linux `~/.config/peji/config.toml`、Windows `%APPDATA%\peji\config.toml`、macOS 对应配置目录），采用键位表形式，支持 `/reload` 热加载；图形化设置界面以后再做并写回同一配置文件；键位冲突检测与提示逻辑放在 `peji-core` 并配单元测试。
+- 实施顺序：先完成终端式命令栏体验切片，再做键位配置系统切片；两者均属 v0.1.x 打磨，排在 v0.2（SVG + PDF）之前或与之并行。
 
 ## v0.2：矢量核心与原生选字
 
