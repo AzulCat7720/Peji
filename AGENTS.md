@@ -1,10 +1,10 @@
 # AGENTS.md — Peji 工程规范与 Vibe Coding 护栏
 
-> 每次开始新会话前，请先阅读本文件。本项目的首要原则是：**小步可运行切片 + 严格契约 + 轻量端优先（Win + Linux）**。
+> 每次开始新会话前，请先阅读本文件。本项目的首要原则是：**小步可运行切片 + 严格契约 + 轻量端优先（Win + Linux + macOS）**。
 
 ## 1. 当前阶段与范围锁（Scope Lock）
 
-* **当前阶段**：轻量端 MVP（Win + Linux 双端 core 体验）。
+* **当前阶段**：轻量端 MVP（Windows + Linux + macOS 三端 core 体验；macOS 目前仅 CI 编译/测试验证，未经实机运行验证）。
 * **核心能力边界**：常见位图查看、SVG (`resvg`) 与基础 PDF 查看、`DocSpace` 统一坐标契约、应用内 `:` 命令栏、基础元数据只读预览与非破坏性 `.xmp` 边车思路。
 * **禁止提前实现**：在主线未稳定前，禁止主动引入 WebKitGTK / WebView2、CDR/DWG/VSDX 桥接器、重型 ONNX 推理依赖、复杂的跨平台共享内存原语或外部 `peji-ctl` 双向 RPC。相关想法一律记录在 `docs/roadmap-backlog.md`。
 
@@ -16,7 +16,7 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-（若本机已配置交叉目标，请额外保持 Win/Linux 平台无关代码可通过检查。）
+（若本机已配置交叉目标，请额外保持 Win/Linux/macOS 平台无关代码可通过检查。）
 
 ## 3. 架构红线（不可违反）
 

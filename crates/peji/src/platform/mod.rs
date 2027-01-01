@@ -13,16 +13,21 @@ pub(crate) struct SystemFont {
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::load_system_cjk_font;
 
+#[cfg(target_os = "macos")]
+pub(crate) use macos::load_system_cjk_font;
+
 #[cfg(target_os = "windows")]
 pub(crate) use windows::load_system_cjk_font;
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub(crate) fn load_system_cjk_font() -> Option<SystemFont> {
     None
 }

@@ -1,6 +1,6 @@
 # Peji Roadmap
 
-Peji 是面向 **Windows + Linux 双端**的 Rust 图片查看器，全程以 vibe coding 方式开发：小步可运行切片 + 严格契约 + 自动化回归。
+Peji 是面向 **Windows + Linux + macOS 三端**的 Rust 图片查看器（其中 macOS 目前仅通过 CI 编译/测试验证，未经实机测试），全程以 vibe coding 方式开发：小步可运行切片 + 严格契约 + 自动化回归。
 
 本文件是路线总览。详细规划见 [`docs/development-plan.md`](docs/development-plan.md)，延后清单与触发条件见 [`docs/roadmap-backlog.md`](docs/roadmap-backlog.md)，关键取舍见 [`docs/adr/0001-lightweight-cross-platform-first.md`](docs/adr/0001-lightweight-cross-platform-first.md)，AI 协作规范见 [`AGENTS.md`](AGENTS.md)。
 
@@ -22,7 +22,7 @@ Peji 是面向 **Windows + Linux 双端**的 Rust 图片查看器，全程以 vi
 - `peji-core` 视口缩放 / 平移 / 旋转，鼠标与快捷键统一翻译为 `Command`。
 - 底部内嵌 `:` 命令栏（`:zoom`、`:fit`、`:rot`、`:next`、`:meta`）。
 - 基础只读元数据侧边栏。
-- Win + Linux 双端可编译运行（CI 双端检查）。
+- Win + Linux 可编译运行，macOS 通过 CI 编译/测试验证（未经实机测试）；CI 三端检查。
 
 ## v0.2：矢量核心与原生选字
 
@@ -48,5 +48,5 @@ Peji 是面向 **Windows + Linux 双端**的 Rust 图片查看器，全程以 vi
 
 ## 已知坑（提前记录）
 
-- egui 默认字体不带中文字形：中文界面与 OCR 结果显示前，需专门加载中文字体（如 Noto Sans CJK），Win/Linux 双端验证。
+- egui 默认字体不带中文字形：中文界面与 OCR 结果显示前，需专门加载中文字体（如 Noto Sans CJK / 苹方 / 华文黑体），Win/Linux/macOS 三端验证（macOS 暂为 CI 验证）。
 - `pdfium` 是外部动态库：走可选 feature + `ToolResolver` 探测（应用旁侧目录 → `PATH` → 明确指引），CI 固定版本并校验哈希。
