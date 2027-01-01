@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Linux needs no extra GUI system packages for the current build:
+      # eframe's glow/x11/wayland backends load libX11, libEGL, libwayland and
+      # xkbcommon dynamically at runtime (glutin's "libloading", x11-dl and
+      # wayland-sys "dlopen"), and the only pkg-config probes in the dependency
+      # graph are skipped or optional. cargo check/test/clippy stay headless.
+      # If a future feature enables a build-time pkg-config probe (for example
+      # smithay-client-toolkit's "xkbcommon"), install the minimal matching
+      # -dev package (libxkbcommon-dev / libwayland-dev) here and note why.
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo check
+        run: cargo check --workspace
+
+      - name: cargo test
+        run: cargo test --workspace
+
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
