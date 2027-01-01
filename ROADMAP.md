@@ -1,56 +1,52 @@
 # Peji Roadmap
 
-Peji 是一个用 Rust 编写的快速跨平台图片查看器，目标是解决现有查看器在矢量图显示和多语言 OCR 上的不足。开发从 Linux（Fedora / KDE）起步，后续支持 Windows 等其他系统，它不只是一个 Linux 应用。
+Peji 是面向 **Windows + Linux 双端**的 Rust 图片查看器，全程以 vibe coding 方式开发：小步可运行切片 + 严格契约 + 自动化回归。
 
-## 设计原则
+本文件是路线总览。详细规划见 [`docs/development-plan.md`](docs/development-plan.md)，延后清单与触发条件见 [`docs/roadmap-backlog.md`](docs/roadmap-backlog.md)，关键取舍见 [`docs/adr/0001-lightweight-cross-platform-first.md`](docs/adr/0001-lightweight-cross-platform-first.md)，AI 协作规范见 [`AGENTS.md`](AGENTS.md)。
 
-- 一次只做一个小功能，做完、验证、提交，再做下一个。
-- 先跑通，再完善；每个版本都应该是能实际使用的。
-- 跨平台优先：选型时优先选择支持 Linux 与 Windows 的库，避免把核心逻辑绑死在某个桌面环境上；平台相关代码（文件关联、剪贴板、打包等）单独隔离。
-- 先在 Fedora 上开发验证，Windows 支持在核心功能稳定后跟进。
+## 当前策略：轻量端优先
 
-## v0.1 基础查看（MVP）
+- 先打通纯 Rust / 跨平台核心体验：常见位图、`resvg` 静态 SVG、基础 PDF、内嵌 `:` 命令栏、只读元数据与非破坏 `.xmp` 边车。
+- 重型能力（WebKitGTK/WebView2、CAD 桥接、OCR、外部 `peji-ctl`、全量元数据写回）通过 Cargo feature flag 隔离并延后，触发条件见 backlog。
+- 架构红线：UI 壳层极薄，交互内核在无 UI 依赖的 `peji-core`；统一 `Command` 总线；`DocSpace` 为唯一坐标真值。
 
-- [ ] 搭建 Rust 项目骨架（Cargo、基础目录结构、CI 检查）
-- [ ] 打开并显示 PNG / JPG 图片
-- [ ] 鼠标滚轮缩放、拖动平移
-- [ ] 上一张 / 下一张切换（同目录图片）
-- [ ] 基础键盘快捷键（方向键切换、Esc 退出等）
+## Phase 0：脚手架与契约
 
-## v0.2 矢量图支持
+- Cargo Workspace 脚手架，先只建最小集：`core-types`（`DocSpace`、`TextSpan`、`Command`、`Capability` 最小契约）与 `peji`（egui/eframe 空窗口）。
+- `AGENTS.md` 工程规范与范围锁。
+- `fixtures/` 黄金样本集（已知精确坐标的合成 SVG/PDF 等），随功能逐步补齐。
 
-- [ ] 完整渲染 SVG（使用 resvg），解决 KDE 自带查看器显示不全的问题
-- [ ] SVG 无损缩放（放大不糊）
-- [ ] 常见图片格式补齐（WebP、GIF、BMP 等）
+## v0.1：轻量端 MVP 看图骨架 + 内嵌命令栏
 
-## v0.3 多语言 OCR
+- Tier 1 位图查看（PNG/JPEG/WebP 等）：打开、显示、目录遍历切换。
+- `peji-core` 视口缩放 / 平移 / 旋转，鼠标与快捷键统一翻译为 `Command`。
+- 底部内嵌 `:` 命令栏（`:zoom`、`:fit`、`:rot`、`:next`、`:meta`）。
+- 基础只读元数据侧边栏。
+- Win + Linux 双端可编译运行（CI 双端检查）。
 
-- [ ] 接入 OCR 引擎（先考虑 Tesseract）
-- [ ] 支持中文（简体）+ 英文识别，可扩展其他语言
-- [ ] 框选图片区域识别文字
-- [ ] 一键复制识别结果到剪贴板
+## v0.2：矢量核心与原生选字
 
-## v0.4 元数据
+- 接入 `resvg`（SVG/SVGZ）与 `pdfium-render`（PDF 单页/插画），无级缩放重绘。
+- `DocSpace` 原生矢量文本提取与精准划词复制；Vimium 风格 Hint 跳转。
+- 元数据非破坏性编辑：`Patch` 预览、`Before / After` diff、`--dry-run`、`.xmp` 边车写入。
 
-- [ ] 查看图片元数据（尺寸、格式、EXIF 等）
-- [ ] 编辑常用元数据字段
+## v0.3：多语言 OCR 与外部遥控（触发条件满足后）
 
-## v0.5 Windows 支持
+- `ocr-worker`（feature 隔离）：多语言框选识别与复制，置信度降噪。
+- `peji-ctl` 外部终端遥控（`interprocess` 本地 IPC），前提是内嵌命令栏与 `Command` 总线已稳定。
 
-- [ ] 在 Windows 上编译运行，修复平台相关问题（路径、剪贴板、文件打开方式等）
-- [ ] Windows 打包（安装包或便携版）
-- [ ] CI 增加 Windows 构建检查
+## v0.4：原子写回与本地索引
 
-## 后续想法
+- 元数据原子原地写回（临时文件 + `fsync` + 原子替换 + 失败回滚），按需 `exiftool` 桥接。
+- `rusqlite` 本地索引：图内文字搜索、用户标签/星标。
 
-- [ ] 打包为 Flatpak / Fedora RPM，方便 Linux 安装
-- [ ] macOS 支持评估
-- [ ] 深色模式与主题适配
-- [ ] 插件或脚本扩展
+## v0.5+：Tier 2/3 格式扩展
 
-## 推进方式
+- Tier 2（RAW/PSD/HEIC/AVIF/JXL 等）独立子进程解码，带超时熔断。
+- Tier 3（CDR/VSDX/DXF/DWG 等）仅探测本机外部转换工具，按需解锁。
+- 重型 SVG 后端（WebKitGTK/WebView2 `LiveSurface`）仅在明确需要动态 CSS/JS SVG 时评估。
 
-1. 每个小功能对应一个 GitHub Issue。
-2. 一次只领取一个 Issue，先在本地 Fedora 上运行验证。
-3. 一个小功能一个 commit，提交信息写清楚做了什么。
-4. 完成一个版本后打 tag（如 `v0.1.0`）并写简短更新说明。
+## 已知坑（提前记录）
+
+- egui 默认字体不带中文字形：中文界面与 OCR 结果显示前，需专门加载中文字体（如 Noto Sans CJK），Win/Linux 双端验证。
+- `pdfium` 是外部动态库：走可选 feature + `ToolResolver` 探测（应用旁侧目录 → `PATH` → 明确指引），CI 固定版本并校验哈希。
