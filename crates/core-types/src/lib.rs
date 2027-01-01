@@ -50,6 +50,19 @@ impl DocRect {
     }
 }
 
+/// An axis-aligned size in `DocSpace` (for raster images, pixel dimensions).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DocSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+impl DocSize {
+    pub const fn new(width: f64, height: f64) -> Self {
+        Self { width, height }
+    }
+}
+
 /// A 2D affine transform using the column-vector convention:
 ///
 /// ```text
@@ -144,6 +157,49 @@ impl Affine2D {
 /// The affine matrix mapping `DocSpace` coordinates to view coordinates.
 pub type DocToViewMatrix = Affine2D;
 
+/// Result of uniformly fitting a document into a view rectangle.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FitToView {
+    /// Uniform scale factor applied to document coordinates.
+    pub scale: f64,
+    /// Transform mapping `DocSpace` into view coordinates, centered in the view.
+    pub doc_to_view: DocToViewMatrix,
+}
+
+/// Compute a uniform scale-and-center transform that fits a document of
+/// `doc_size` into a view of `view_width` x `view_height` without distortion.
+///
+/// Degenerate inputs (zero, negative, or non-finite dimensions) yield a zero
+/// scale and an identity transform instead of NaN values.
+pub fn fit_to_view(doc_size: DocSize, view_width: f64, view_height: f64) -> FitToView {
+    let valid = doc_size.width > 0.0
+        && doc_size.height > 0.0
+        && view_width > 0.0
+        && view_height > 0.0
+        && doc_size.width.is_finite()
+        && doc_size.height.is_finite()
+        && view_width.is_finite()
+        && view_height.is_finite();
+
+    if !valid {
+        return FitToView {
+            scale: 0.0,
+            doc_to_view: DocToViewMatrix::identity(),
+        };
+    }
+
+    let scale = (view_width / doc_size.width).min(view_height / doc_size.height);
+    let scaled_width = doc_size.width * scale;
+    let scaled_height = doc_size.height * scale;
+    let tx = (view_width - scaled_width) / 2.0;
+    let ty = (view_height - scaled_height) / 2.0;
+
+    FitToView {
+        scale,
+        doc_to_view: DocToViewMatrix::scale(scale, scale).then(Affine2D::translation(tx, ty)),
+    }
+}
+
 /// Text orientation in `DocSpace`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextDirection {
@@ -221,5 +277,71 @@ mod tests {
         let view = doc_to_view.doc_to_view(DocPoint::new(1.0, 0.0));
         assert!((view.x - 0.0).abs() < 1e-10);
         assert!((view.y - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn fit_wide_image_into_square_view_scales_by_width_and_centers() {
+        let fit = fit_to_view(DocSize::new(200.0, 100.0), 100.0, 100.0);
+        assert!((fit.scale - 0.5).abs() < 1e-10);
+
+        let top_left = fit.doc_to_view.doc_to_view(DocPoint::new(0.0, 0.0));
+        let bottom_right = fit.doc_to_view.doc_to_view(DocPoint::new(200.0, 100.0));
+        assert!((top_left.x - 0.0).abs() < 1e-10);
+        assert!((top_left.y - 25.0).abs() < 1e-10);
+        assert!((bottom_right.x - 100.0).abs() < 1e-10);
+        assert!((bottom_right.y - 75.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn fit_tall_image_into_square_view_scales_by_height_and_centers() {
+        let fit = fit_to_view(DocSize::new(100.0, 200.0), 100.0, 100.0);
+        assert!((fit.scale - 0.5).abs() < 1e-10);
+
+        let top_left = fit.doc_to_view.doc_to_view(DocPoint::new(0.0, 0.0));
+        let bottom_right = fit.doc_to_view.doc_to_view(DocPoint::new(100.0, 200.0));
+        assert!((top_left.x - 25.0).abs() < 1e-10);
+        assert!((top_left.y - 0.0).abs() < 1e-10);
+        assert!((bottom_right.x - 75.0).abs() < 1e-10);
+        assert!((bottom_right.y - 100.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn fit_small_image_upscales_uniformly_and_keeps_aspect_ratio() {
+        let fit = fit_to_view(DocSize::new(200.0, 100.0), 800.0, 800.0);
+        assert!((fit.scale - 4.0).abs() < 1e-10);
+
+        let top_left = fit.doc_to_view.doc_to_view(DocPoint::new(0.0, 0.0));
+        let bottom_right = fit.doc_to_view.doc_to_view(DocPoint::new(200.0, 100.0));
+        let rendered_width = bottom_right.x - top_left.x;
+        let rendered_height = bottom_right.y - top_left.y;
+        assert!((rendered_width - 800.0).abs() < 1e-10);
+        assert!((rendered_height - 400.0).abs() < 1e-10);
+        assert!((rendered_width / rendered_height - 2.0).abs() < 1e-10);
+        assert!((top_left.y - 200.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn fit_centers_document_center_at_view_center() {
+        let fit = fit_to_view(DocSize::new(300.0, 150.0), 640.0, 480.0);
+        let center = fit.doc_to_view.doc_to_view(DocPoint::new(150.0, 75.0));
+        assert!((center.x - 320.0).abs() < 1e-10);
+        assert!((center.y - 240.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn fit_degenerate_sizes_do_not_produce_nan() {
+        for (doc, view_w, view_h) in [
+            (DocSize::new(0.0, 100.0), 100.0, 100.0),
+            (DocSize::new(100.0, 0.0), 100.0, 100.0),
+            (DocSize::new(100.0, 100.0), 0.0, 100.0),
+            (DocSize::new(100.0, 100.0), 100.0, -1.0),
+            (DocSize::new(f64::NAN, 100.0), 100.0, 100.0),
+        ] {
+            let fit = fit_to_view(doc, view_w, view_h);
+            assert_eq!(fit.scale, 0.0);
+            let point = fit.doc_to_view.doc_to_view(DocPoint::new(10.0, 20.0));
+            assert!(point.x.is_finite());
+            assert!(point.y.is_finite());
+        }
     }
 }
