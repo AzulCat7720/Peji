@@ -225,10 +225,24 @@ pub struct TextSpan {
 /// this enum.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Command {
-    Zoom { factor: f64 },
+    /// Multiply the current view scale by `factor` while keeping `anchor`
+    /// (in view coordinates) fixed, e.g. under the mouse cursor.
+    Zoom {
+        factor: f64,
+        anchor: ViewPoint,
+    },
+    /// Reset zoom to 1:1 actual size.
+    ActualSize,
     FitToWindow,
-    Rotate { degrees: f64 },
-    Pan { dx: f64, dy: f64 },
+    /// Rotate clockwise by `degrees`, snapped to 90-degree steps.
+    Rotate {
+        degrees: f64,
+    },
+    /// Pan by a delta in view coordinates.
+    Pan {
+        dx: f64,
+        dy: f64,
+    },
     Previous,
     Next,
     Quit,
