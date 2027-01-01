@@ -1,5 +1,5 @@
 # Peji
-A fast cross-platform image viewer in Rust with full SVG rendering, multilingual OCR text selection, and complete metadata editing. Development starts on Linux (Fedora / KDE), with Windows support planned — Peji is not only a Linux app.
+A fast cross-platform image viewer in Rust with full SVG rendering, multilingual OCR text selection, and complete metadata editing. Development starts on Linux (Fedora / KDE), with Windows support planned.
 
 >项目建设中...
 >
