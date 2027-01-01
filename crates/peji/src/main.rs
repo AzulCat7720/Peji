@@ -1,4 +1,6 @@
+mod fonts;
 mod image_source;
+mod platform;
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -118,6 +120,8 @@ struct PejiApp {
 
 impl PejiApp {
     fn new(path: Option<PathBuf>, cc: &eframe::CreationContext<'_>) -> Self {
+        fonts::install_cjk_font(&cc.egui_ctx);
+
         let mut playlist = Playlist::default();
         let mut loader = ImageLoader::new();
 
@@ -404,8 +408,8 @@ impl PejiApp {
         let Some((index, total)) = self.playlist.position() else {
             return;
         };
-        // Known limitation: the default egui fonts do not include CJK glyphs,
-        // so non-ASCII filenames may render as boxes until a CJK font is loaded.
+        // CJK filename glyphs come from the system CJK fallback registered at
+        // startup (see `fonts::install_cjk_font`); egui's Latin defaults remain.
         let file_name = self
             .playlist
             .current_path()
