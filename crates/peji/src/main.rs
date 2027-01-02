@@ -9,6 +9,7 @@ mod svg_source;
 mod svg_text;
 mod tool_resolver;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -24,8 +25,9 @@ use pdf_source::{
     render_pdf_page,
 };
 use peji_core::{
-    CommandBarCommand, FileMetadata, MetaCommand, OcrCommand, OcrError, OcrService, PageCursor,
-    Playlist, TextSelection, Viewport, crop_doc_region, parse_command_bar, view_to_doc,
+    CommandBarCommand, FileMetadata, MetaCommand, MetadataEditError, MetadataEditor,
+    MetadataPatch, MetadataSource, OcrCommand, OcrError, OcrService, PageCursor, Playlist,
+    TextSelection, UndoRecord, Viewport, crop_doc_region, parse_command_bar, view_to_doc,
 };
 use render_plan::plan_render;
 use svg_source::{
@@ -33,7 +35,7 @@ use svg_source::{
 };
 
 const COMMAND_HINT: &str =
-    "next | prev | zoom <factor> | page <number> | copy | meta [copy|gps] | fit | rot | ocr on|off|list|use <scheme> | quit";
+    "next | prev | zoom <factor> | page <number> | copy | meta [copy|gps|diff|apply [--dry-run]|discard|undo] | meta set <field> <value> | meta tag add|remove <tag> | meta unset <field> | fit | rot | ocr on|off|list|use <scheme> | quit";
 const STATUS_MESSAGE_DURATION: Duration = Duration::from_secs(3);
 
 /// The command bar opens on the typed `/` character, not on a physical key.
@@ -309,6 +311,8 @@ struct PejiApp {
     metadata_panel_open: bool,
     metadata_gps_revealed: bool,
     pending_meta_commands: Vec<MetaCommand>,
+    metadata_editor: Option<MetadataEditor>,
+    metadata_undo_history: HashMap<PathBuf, Vec<UndoRecord>>,
     status: Option<StatusMessage>,
 }
 
@@ -359,6 +363,8 @@ impl PejiApp {
             metadata_panel_open: false,
             metadata_gps_revealed: false,
             pending_meta_commands: Vec::new(),
+            metadata_editor: None,
+            metadata_undo_history: HashMap::new(),
             status: None,
         }
     }
@@ -398,15 +404,22 @@ impl PejiApp {
                 continue;
             }
             self.pending_metadata_id = None;
-            if self.playlist.current_path() != Some(result.path.as_path()) {
+            let path = result.path;
+            if self.playlist.current_path() != Some(path.as_path()) {
                 continue;
             }
             match result.outcome {
                 Ok(metadata) => {
+                    let mut editor = MetadataEditor::new(&path, metadata.xmp.as_ref());
+                    if let Some(stack) = self.metadata_undo_history.remove(&path) {
+                        editor.restore_undo_stack(stack);
+                    }
+                    self.metadata_editor = Some(editor);
                     self.metadata = Some(metadata);
                     self.metadata_error = None;
                 }
                 Err(error) => {
+                    self.metadata_editor = None;
                     self.metadata = None;
                     self.metadata_error = Some(error);
                 }
@@ -636,6 +649,12 @@ impl PejiApp {
         self.selection_drag_anchor = None;
         self.ocr_drag_rect = None;
         self.pending_ocr_request = None;
+        if let Some(mut editor) = self.metadata_editor.take() {
+            let stack = editor.take_undo_stack();
+            if !stack.is_empty() {
+                self.metadata_undo_history.insert(editor.path.clone(), stack);
+            }
+        }
         self.metadata = None;
         self.metadata_error = None;
         self.pending_metadata_id = None;
@@ -761,6 +780,24 @@ impl PejiApp {
         self.status = None;
     }
 
+    fn has_pending_metadata_edit(&self) -> bool {
+        self.metadata_editor
+            .as_ref()
+            .is_some_and(MetadataEditor::has_pending)
+    }
+
+    fn ensure_no_pending_metadata_edit(&mut self, ctx: &egui::Context) -> bool {
+        if self.has_pending_metadata_edit() {
+            self.set_status_with_duration(
+                "Unsaved metadata changes: run /meta apply or /meta discard before leaving this file",
+                ctx,
+                Duration::from_secs(6),
+            );
+            return false;
+        }
+        true
+    }
+
     fn advance_page_or_file(&mut self, forward: bool, ctx: &egui::Context) {
         let mut moved_page = false;
         if let Some(cursor) = self.pdf_page.as_mut()
@@ -775,6 +812,9 @@ impl PejiApp {
         }
         if moved_page {
             self.request_current_pdf_page(ctx);
+            return;
+        }
+        if !self.ensure_no_pending_metadata_edit(ctx) {
             return;
         }
         let moved_file = if forward {
@@ -800,15 +840,17 @@ impl PejiApp {
     fn apply_command(&mut self, command: Command, view_size: DocSize, ctx: &egui::Context) {
         match command {
             Command::Quit => {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if self.ensure_no_pending_metadata_edit(ctx) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
             Command::Next => {
-                if self.playlist.next_image() {
+                if self.ensure_no_pending_metadata_edit(ctx) && self.playlist.next_image() {
                     self.load_current(ctx);
                 }
             }
             Command::Previous => {
-                if self.playlist.previous_image() {
+                if self.ensure_no_pending_metadata_edit(ctx) && self.playlist.previous_image() {
                     self.load_current(ctx);
                 }
             }
@@ -881,6 +923,120 @@ impl PejiApp {
         }
     }
 
+    fn metadata_unavailable_message(&self) -> String {
+        match &self.metadata_error {
+            Some(error) => format!("Metadata unavailable: {error}"),
+            None => "Metadata is still loading".to_string(),
+        }
+    }
+
+    fn handle_meta_edit_action<F>(&mut self, action: F, ctx: &egui::Context)
+    where
+        F: FnOnce(&mut MetadataEditor) -> Result<MetadataPatch, MetadataEditError>,
+    {
+        let result = match self.metadata_editor.as_mut() {
+            Some(editor) => action(editor),
+            None => {
+                let message = self.metadata_unavailable_message();
+                self.set_status(message, ctx);
+                return;
+            }
+        };
+        match result {
+            Ok(patch) => {
+                if patch.is_empty() {
+                    self.set_status("No pending metadata changes", ctx);
+                } else {
+                    let summary = patch.summary();
+                    self.set_status_with_duration(
+                        format!(
+                            "Pending metadata change: {summary} (use /meta diff, /meta apply or /meta discard)"
+                        ),
+                        ctx,
+                        Duration::from_secs(6),
+                    );
+                }
+            }
+            Err(error) => self.set_status(format!("Metadata edit failed: {error}"), ctx),
+        }
+    }
+
+    fn apply_meta_patch(&mut self, dry_run: bool, ctx: &egui::Context) {
+        let result = match self.metadata_editor.as_mut() {
+            Some(editor) => editor.apply(dry_run),
+            None => {
+                let message = self.metadata_unavailable_message();
+                self.set_status(message, ctx);
+                return;
+            }
+        };
+        match result {
+            Ok(outcome) => {
+                let summary = outcome.patch.summary();
+                if outcome.dry_run {
+                    eprintln!(
+                        "[peji] /meta apply --dry-run -> {}",
+                        outcome.sidecar_path.display()
+                    );
+                    eprintln!("{}", outcome.content);
+                    self.set_status_with_duration(
+                        format!(
+                            "Dry run (not written): {summary}\nFull XMP sidecar content printed to log ({} bytes)",
+                            outcome.content.len()
+                        ),
+                        ctx,
+                        Duration::from_secs(10),
+                    );
+                } else {
+                    let xmp = self
+                        .metadata_editor
+                        .as_ref()
+                        .and_then(|editor| editor.staged.to_xmp_info(MetadataSource::Sidecar));
+                    if let Some(metadata) = self.metadata.as_mut() {
+                        metadata.xmp = xmp;
+                    }
+                    self.set_status_with_duration(
+                        format!(
+                            "Applied metadata to {}: {summary}",
+                            outcome.sidecar_path.display()
+                        ),
+                        ctx,
+                        Duration::from_secs(8),
+                    );
+                }
+            }
+            Err(error) => self.set_status(format!("Metadata apply failed: {error}"), ctx),
+        }
+    }
+
+    fn undo_meta_patch(&mut self, ctx: &egui::Context) {
+        let result = match self.metadata_editor.as_mut() {
+            Some(editor) => editor.undo(),
+            None => {
+                let message = self.metadata_unavailable_message();
+                self.set_status(message, ctx);
+                return;
+            }
+        };
+        match result {
+            Ok(outcome) => {
+                let source = if outcome.restored_sidecar {
+                    MetadataSource::Sidecar
+                } else {
+                    MetadataSource::Embedded
+                };
+                if let Some(metadata) = self.metadata.as_mut() {
+                    metadata.xmp = outcome.fields.to_xmp_info(source);
+                }
+                self.set_status(
+                    format!("Undid last metadata apply on {}", outcome.sidecar_path.display()),
+                    ctx,
+                );
+            }
+            Err(error) => self.set_status(format!("Metadata undo failed: {error}"), ctx),
+        }
+    }
+
     fn apply_meta_command(&mut self, command: MetaCommand, ctx: &egui::Context) {
         match command {
             MetaCommand::Toggle => {
@@ -907,6 +1063,56 @@ impl PejiApp {
                     self.set_status("Metadata is still loading", ctx);
                 }
             }
+            MetaCommand::Set { field, value } => {
+                self.handle_meta_edit_action(|editor| editor.set_text(field, value), ctx);
+            }
+            MetaCommand::SetRating(rating) => {
+                self.handle_meta_edit_action(|editor| editor.set_rating(rating), ctx);
+            }
+            MetaCommand::TagAdd(tag) => {
+                self.handle_meta_edit_action(|editor| editor.add_tag(&tag), ctx);
+            }
+            MetaCommand::TagRemove(tag) => {
+                self.handle_meta_edit_action(|editor| editor.remove_tag(&tag), ctx);
+            }
+            MetaCommand::Unset(field) => {
+                self.handle_meta_edit_action(|editor| editor.unset(field), ctx);
+            }
+            MetaCommand::Diff => {
+                let lines = self
+                    .metadata_editor
+                    .as_ref()
+                    .map(MetadataEditor::diff_lines)
+                    .unwrap_or_default();
+                if self.metadata_editor.is_none() {
+                    let message = self.metadata_unavailable_message();
+                    self.set_status(message, ctx);
+                } else if lines.is_empty() {
+                    self.set_status("No pending metadata changes", ctx);
+                } else {
+                    self.set_status_with_duration(
+                        format!("Pending metadata diff:\n{}", lines.join("\n")),
+                        ctx,
+                        Duration::from_secs(10),
+                    );
+                }
+            }
+            MetaCommand::Apply { dry_run } => self.apply_meta_patch(dry_run, ctx),
+            MetaCommand::Discard => match self.metadata_editor.as_mut() {
+                Some(editor) => {
+                    if editor.has_pending() {
+                        editor.discard();
+                        self.set_status("Discarded pending metadata changes", ctx);
+                    } else {
+                        self.set_status("No pending metadata changes", ctx);
+                    }
+                }
+                None => {
+                    let message = self.metadata_unavailable_message();
+                    self.set_status(message, ctx);
+                }
+            },
+            MetaCommand::Undo => self.undo_meta_patch(ctx),
         }
     }
 
@@ -1284,6 +1490,15 @@ impl PejiApp {
             232,
         );
         let max_height = (ui.ctx().content_rect().height() - 116.0).max(160.0);
+        let pending_diffs = self
+            .metadata_editor
+            .as_ref()
+            .map(MetadataEditor::diff_lines)
+            .unwrap_or_default();
+        let pending_sidecar = self
+            .metadata_editor
+            .as_ref()
+            .map(|editor| editor.sidecar_path.clone());
         let mut close_requested = false;
         egui::Area::new(egui::Id::unique("peji_metadata_panel"))
             .order(egui::Order::Foreground)
@@ -1347,6 +1562,41 @@ impl PejiApp {
                                             ui.add(egui::Label::new(value).wrap());
                                         });
                                     }
+                                }
+                                if !pending_diffs.is_empty() {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new("Pending changes")
+                                            .strong()
+                                            .color(ui.visuals().warn_fg_color),
+                                    );
+                                    for line in &pending_diffs {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(line)
+                                                    .color(ui.visuals().warn_fg_color),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    if let Some(path) = &pending_sidecar {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(format!(
+                                                    "Sidecar: {}",
+                                                    path.display()
+                                                ))
+                                                .small(),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Run /meta diff, /meta apply or /meta discard",
+                                        )
+                                        .small(),
+                                    );
                                 }
                             });
                     });

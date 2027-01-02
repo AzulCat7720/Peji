@@ -153,6 +153,32 @@ impl ExifInfo {
     }
 }
 
+/// Where a displayed metadata field came from. Sidecar XMP takes precedence
+/// over embedded XMP; the panel annotates each field with its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataSource {
+    Embedded,
+    Sidecar,
+}
+
+impl MetadataSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Embedded => "embedded",
+            Self::Sidecar => "sidecar",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct XmpSources {
+    pub title: Option<MetadataSource>,
+    pub description: Option<MetadataSource>,
+    pub creator: Option<MetadataSource>,
+    pub tags: Option<MetadataSource>,
+    pub rating: Option<MetadataSource>,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct XmpInfo {
     pub title: Option<String>,
@@ -160,6 +186,7 @@ pub struct XmpInfo {
     pub creator: Option<String>,
     pub tags: Vec<String>,
     pub rating: Option<String>,
+    pub sources: XmpSources,
 }
 
 impl XmpInfo {
@@ -174,18 +201,23 @@ impl XmpInfo {
     fn merge_missing(&mut self, other: &XmpInfo) {
         if self.title.is_none() {
             self.title = other.title.clone();
+            self.sources.title = other.sources.title;
         }
         if self.description.is_none() {
             self.description = other.description.clone();
+            self.sources.description = other.sources.description;
         }
         if self.creator.is_none() {
             self.creator = other.creator.clone();
+            self.sources.creator = other.sources.creator;
         }
         if self.tags.is_empty() {
             self.tags = other.tags.clone();
+            self.sources.tags = other.sources.tags;
         }
         if self.rating.is_none() {
             self.rating = other.rating.clone();
+            self.sources.rating = other.sources.rating;
         }
     }
 }
@@ -336,16 +368,22 @@ impl FileMetadata {
         {
             let mut fields = Vec::new();
             if let Some(title) = &xmp.title {
-                fields.push(field("Title", title));
+                fields.push(field("Title", &with_source(title, xmp.sources.title)));
             }
             if let Some(description) = &xmp.description {
-                fields.push(field("Description", description));
+                fields.push(field(
+                    "Description",
+                    &with_source(description, xmp.sources.description),
+                ));
             }
             if let Some(creator) = &xmp.creator {
-                fields.push(field("Author", creator));
+                fields.push(field("Author", &with_source(creator, xmp.sources.creator)));
             }
             if !xmp.tags.is_empty() {
-                fields.push(field("Tags", &xmp.tags.join(", ")));
+                fields.push(field(
+                    "Tags",
+                    &with_source(&xmp.tags.join(", "), xmp.sources.tags),
+                ));
             }
             if let Some(rating) = &xmp.rating {
                 let display = if rating.chars().all(|c| c.is_ascii_digit()) {
@@ -353,7 +391,10 @@ impl FileMetadata {
                 } else {
                     rating.clone()
                 };
-                fields.push(field("Rating", &display));
+                fields.push(field(
+                    "Rating",
+                    &with_source(&display, xmp.sources.rating),
+                ));
             }
             sections.push(MetadataSection {
                 title: "XMP".to_string(),
@@ -426,6 +467,13 @@ fn field(label: &str, value: &str) -> MetadataField {
     MetadataField {
         label: label.to_string(),
         value: value.to_string(),
+    }
+}
+
+fn with_source(value: &str, source: Option<MetadataSource>) -> String {
+    match source {
+        Some(source) => format!("{value} [{}]", source.label()),
+        None => value.to_string(),
     }
 }
 
@@ -558,11 +606,29 @@ fn parse_metadata_inner(
     }
 
     let mut xmp = svg_xmp;
-    if let Some(raw) = blocks.xmp.as_deref() {
-        apply_xmp(raw, "XMP", &mut xmp, warnings);
+    if let Some(info) = xmp.as_mut() {
+        assign_xmp_sources(info, MetadataSource::Embedded);
     }
-    if let Some(sidecar) = read_sidecar_xmp(path, format, warnings) {
-        apply_xmp(&sidecar, "XMP sidecar", &mut xmp, warnings);
+    if let Some(raw) = blocks.xmp.as_deref() {
+        apply_xmp(raw, "XMP", MetadataSource::Embedded, &mut xmp, warnings);
+    }
+    // A valid sidecar XMP overrides embedded XMP for display. A missing or
+    // corrupt sidecar falls back to embedded XMP with a visible warning; the
+    // editor later refuses to overwrite a corrupt sidecar.
+    if let Some(sidecar) = read_sidecar_xmp(path, warnings) {
+        match parse_xmp_bytes(&sidecar) {
+            Ok(Some(mut info)) => {
+                assign_xmp_sources(&mut info, MetadataSource::Sidecar);
+                xmp = (!info.is_empty()).then_some(info);
+            }
+            Ok(None) => warnings.push(format!(
+                "XMP sidecar skipped: empty packet ('{}')",
+                sidecar_path_for(path).display()
+            )),
+            Err(error) => warnings.push(format!(
+                "XMP sidecar skipped: malformed XML ({error})"
+            )),
+        }
     }
 
     let mut metadata = FileMetadata {
@@ -1240,7 +1306,7 @@ fn set_if_empty(target: &mut Option<String>, value: String) {
     }
 }
 
-fn parse_xmp_bytes(bytes: &[u8]) -> Result<Option<XmpInfo>, String> {
+pub(crate) fn parse_xmp_bytes(bytes: &[u8]) -> Result<Option<XmpInfo>, String> {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text
         .trim_matches(|character: char| {
@@ -1413,17 +1479,39 @@ fn sanitize_text(raw: &str) -> String {
         .to_string()
 }
 
+fn assign_xmp_sources(info: &mut XmpInfo, source: MetadataSource) {
+    if info.title.is_some() {
+        info.sources.title = Some(source);
+    }
+    if info.description.is_some() {
+        info.sources.description = Some(source);
+    }
+    if info.creator.is_some() {
+        info.sources.creator = Some(source);
+    }
+    if !info.tags.is_empty() {
+        info.sources.tags = Some(source);
+    }
+    if info.rating.is_some() {
+        info.sources.rating = Some(source);
+    }
+}
+
 fn apply_xmp(
     bytes: &[u8],
     source: &str,
+    origin: MetadataSource,
     target: &mut Option<XmpInfo>,
     warnings: &mut Vec<String>,
 ) {
     match parse_xmp_bytes(bytes) {
-        Ok(Some(info)) if !info.is_empty() => match target {
-            Some(existing) => existing.merge_missing(&info),
-            None => *target = Some(info),
-        },
+        Ok(Some(mut info)) if !info.is_empty() => {
+            assign_xmp_sources(&mut info, origin);
+            match target {
+                Some(existing) => existing.merge_missing(&info),
+                None => *target = Some(info),
+            }
+        }
         Ok(_) => {}
         Err(error) => warnings.push(format!("{source} skipped: malformed XML ({error})")),
     }
@@ -1575,11 +1663,12 @@ fn pdf_page_count(data: &[u8]) -> Option<u32> {
     (count > 0).then_some(count)
 }
 
-fn read_sidecar_xmp(
-    path: &Path,
-    format: Format,
-    warnings: &mut Vec<String>,
-) -> Option<Vec<u8>> {
+/// Same-directory sidecar path: `photo.jpg` -> `photo.xmp`.
+pub fn sidecar_path_for(path: &Path) -> PathBuf {
+    path.with_extension("xmp")
+}
+
+fn read_sidecar_xmp(path: &Path, warnings: &mut Vec<String>) -> Option<Vec<u8>> {
     if path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -1587,41 +1676,30 @@ fn read_sidecar_xmp(
     {
         return None;
     }
-    let _ = format;
-    let mut candidates = Vec::new();
-    let mut appended = path.as_os_str().to_os_string();
-    appended.push(".xmp");
-    candidates.push(PathBuf::from(appended));
-    let with_extension = path.with_extension("xmp");
-    if with_extension != path && !candidates.contains(&with_extension) {
-        candidates.push(with_extension);
+    let candidate = sidecar_path_for(path);
+    let metadata = match fs::metadata(&candidate) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        _ => return None,
+    };
+    if metadata.len() > MAX_METADATA_BLOCK_BYTES as u64 {
+        warnings.push(format!(
+            "Skipped oversized XMP sidecar '{}' ({} bytes; limit {} bytes)",
+            candidate.display(),
+            metadata.len(),
+            MAX_METADATA_BLOCK_BYTES
+        ));
+        return None;
     }
-    for candidate in candidates {
-        let metadata = match fs::metadata(&candidate) {
-            Ok(metadata) if metadata.is_file() => metadata,
-            _ => continue,
-        };
-        if metadata.len() > MAX_METADATA_BLOCK_BYTES as u64 {
+    match fs::read(&candidate) {
+        Ok(bytes) => Some(bytes),
+        Err(error) => {
             warnings.push(format!(
-                "Skipped oversized XMP sidecar '{}' ({} bytes; limit {} bytes)",
-                candidate.display(),
-                metadata.len(),
-                MAX_METADATA_BLOCK_BYTES
+                "XMP sidecar '{}' unreadable: {error}",
+                candidate.display()
             ));
-            return None;
-        }
-        match fs::read(&candidate) {
-            Ok(bytes) => return Some(bytes),
-            Err(error) => {
-                warnings.push(format!(
-                    "XMP sidecar '{}' unreadable: {error}",
-                    candidate.display()
-                ));
-                return None;
-            }
+            None
         }
     }
-    None
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1780,6 +1858,7 @@ mod tests {
     impl Drop for TempFile {
         fn drop(&mut self) {
             let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_file(sidecar_path_for(&self.path));
         }
     }
 
@@ -1999,6 +2078,42 @@ mod tests {
         assert!(copy.contains("Title: Harbor at Night"));
         assert!(copy.contains("Tags: travel, night"));
         assert!(copy.contains("Rating: 5 / 5"));
+    }
+
+    #[test]
+    fn sidecar_xmp_overrides_embedded_and_labels_source() {
+        let jpeg = jpeg_with_app1(&[xmp_segment(sample_xmp())]);
+        let fixture = TempFile::new("jpg", &jpeg);
+        let sidecar = sidecar_path_for(fixture.path());
+        let sidecar_xml = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmp:Rating="2"><dc:title><rdf:Alt><rdf:li xml:lang="x-default">Sidecar Title</rdf:li></rdf:Alt></dc:title></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        fs::write(&sidecar, sidecar_xml).expect("write sidecar");
+
+        let metadata = read_metadata(fixture.path()).expect("metadata should read");
+        let xmp = metadata.xmp.as_ref().expect("sidecar XMP should be displayed");
+        assert_eq!(xmp.title.as_deref(), Some("Sidecar Title"));
+        assert_eq!(xmp.rating.as_deref(), Some("2"));
+        assert_eq!(xmp.sources.title, Some(MetadataSource::Sidecar));
+        assert_eq!(xmp.sources.rating, Some(MetadataSource::Sidecar));
+        // A valid sidecar overrides the embedded XMP block for display.
+        assert!(xmp.description.is_none());
+        let copy = metadata.to_copy_text(false);
+        assert!(copy.contains("Title: Sidecar Title [sidecar]"));
+        assert!(copy.contains("Rating: 2 / 5 [sidecar]"));
+
+        fs::write(&sidecar, b"<broken").expect("write corrupt sidecar");
+        let metadata = read_metadata(fixture.path()).expect("metadata should still read");
+        let xmp = metadata.xmp.as_ref().expect("embedded XMP should fall back");
+        assert_eq!(xmp.title.as_deref(), Some("Harbor at Night"));
+        assert_eq!(xmp.sources.title, Some(MetadataSource::Embedded));
+        assert!(
+            metadata
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("XMP sidecar skipped")),
+            "warnings: {:?}",
+            metadata.warnings
+        );
+        assert_eq!(fs::read(&sidecar).expect("read sidecar"), b"<broken");
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! The parser accepts input with or without a leading `/` trigger so the UI can
 //! either pass the prompt contents or include the trigger character.
 
+use crate::metadata_edit::EditableField;
 use core_types::Command;
 use std::fmt;
 
@@ -14,6 +15,7 @@ pub enum CommandParseError {
     MissingArgument(&'static str),
     InvalidZoomFactor(String),
     InvalidPageNumber(String),
+    InvalidMetaArgument(String),
     UnexpectedArguments(String),
 }
 
@@ -28,6 +30,9 @@ impl fmt::Display for CommandParseError {
             }
             Self::InvalidPageNumber(value) => {
                 write!(f, "invalid page number: {value} (expected an integer)")
+            }
+            Self::InvalidMetaArgument(reason) => {
+                write!(f, "invalid metadata argument: {reason}")
             }
             Self::UnexpectedArguments(name) => write!(f, "unexpected arguments for /{name}"),
         }
@@ -45,8 +50,8 @@ pub enum OcrCommand {
     Use { plan: String },
 }
 
-/// Read-only metadata panel commands parsed from `/meta ...` input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Metadata panel and `.xmp` sidecar editing commands parsed from `/meta ...`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetaCommand {
     /// `/meta`: toggle the floating metadata panel.
     Toggle,
@@ -54,6 +59,24 @@ pub enum MetaCommand {
     Copy,
     /// `/meta gps`: toggle display of exact GPS coordinates (masked by default).
     ToggleGps,
+    /// `/meta set <title|description|author> "<value>"`.
+    Set { field: EditableField, value: String },
+    /// `/meta set rating <0-5>`.
+    SetRating(u8),
+    /// `/meta tag add <tag>`.
+    TagAdd(String),
+    /// `/meta tag remove <tag>`.
+    TagRemove(String),
+    /// `/meta unset <title|description|author|tags|rating>`.
+    Unset(EditableField),
+    /// `/meta diff`: show the complete pending Before/After diff.
+    Diff,
+    /// `/meta apply [--dry-run]`.
+    Apply { dry_run: bool },
+    /// `/meta discard`: drop pending edits without writing.
+    Discard,
+    /// `/meta undo`: restore the sidecar state before the last apply.
+    Undo,
 }
 
 /// Parsed `/` command-bar entry: either a core [`Command`], an OCR
@@ -79,28 +102,238 @@ pub fn parse_command_bar(input: &str) -> Result<CommandBarCommand, CommandParseE
     }
 }
 
-/// Parse a `/meta`, `/meta copy`, or `/meta gps` command.
+/// Parse `/meta` commands, including quoted values, tags and sidecar edits.
 pub fn parse_meta_command(input: &str) -> Result<MetaCommand, CommandParseError> {
-    let (name, args) = split_command_line(input)?;
+    let trimmed = input.trim();
+    let body = trimmed.strip_prefix('/').unwrap_or(trimmed).trim();
+    if body.is_empty() {
+        return Err(CommandParseError::Empty);
+    }
+    let mut name_and_rest = body.splitn(2, char::is_whitespace);
+    let name = name_and_rest.next().unwrap_or_default();
+    let rest = name_and_rest.next().unwrap_or_default().trim();
     let normalized = name.to_ascii_lowercase();
     if normalized != "meta" {
         return Err(CommandParseError::UnknownCommand(normalized));
     }
-    match args.as_slice() {
-        [] => Ok(MetaCommand::Toggle),
-        [subcommand] => match subcommand.to_ascii_lowercase().as_str() {
-            "copy" => Ok(MetaCommand::Copy),
-            "gps" => Ok(MetaCommand::ToggleGps),
-            other => Err(CommandParseError::UnknownCommand(format!("meta {other}"))),
-        },
-        [subcommand, ..] if subcommand.eq_ignore_ascii_case("copy") => {
-            Err(CommandParseError::UnexpectedArguments("meta copy".to_string()))
-        }
-        [subcommand, ..] if subcommand.eq_ignore_ascii_case("gps") => {
-            Err(CommandParseError::UnexpectedArguments("meta gps".to_string()))
-        }
-        _ => Err(CommandParseError::UnexpectedArguments("meta".to_string())),
+    if rest.is_empty() {
+        return Ok(MetaCommand::Toggle);
     }
+    let args = tokenize_meta_args(rest)?;
+    let Some(subcommand) = args.first() else {
+        return Ok(MetaCommand::Toggle);
+    };
+    match subcommand.to_ascii_lowercase().as_str() {
+        "copy" => {
+            expect_meta_no_args("meta copy", &args[1..])?;
+            Ok(MetaCommand::Copy)
+        }
+        "gps" => {
+            expect_meta_no_args("meta gps", &args[1..])?;
+            Ok(MetaCommand::ToggleGps)
+        }
+        "diff" => {
+            expect_meta_no_args("meta diff", &args[1..])?;
+            Ok(MetaCommand::Diff)
+        }
+        "discard" => {
+            expect_meta_no_args("meta discard", &args[1..])?;
+            Ok(MetaCommand::Discard)
+        }
+        "undo" => {
+            expect_meta_no_args("meta undo", &args[1..])?;
+            Ok(MetaCommand::Undo)
+        }
+        "apply" => match &args[1..] {
+            [] => Ok(MetaCommand::Apply { dry_run: false }),
+            [flag] if flag == "--dry-run" => Ok(MetaCommand::Apply { dry_run: true }),
+            [other] => Err(CommandParseError::InvalidMetaArgument(format!(
+                "unknown /meta apply option: {other}"
+            ))),
+            _ => Err(CommandParseError::UnexpectedArguments(
+                "meta apply".to_string(),
+            )),
+        },
+        "set" => parse_meta_set(&args[1..]),
+        "tag" => parse_meta_tag(&args[1..]),
+        "unset" => parse_meta_unset(&args[1..]),
+        other => Err(CommandParseError::UnknownCommand(format!("meta {other}"))),
+    }
+}
+
+fn tokenize_meta_args(input: &str) -> Result<Vec<String>, CommandParseError> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars();
+    while let Some(character) = chars.next() {
+        match quote {
+            Some(active) => {
+                if character == active {
+                    quote = None;
+                } else if character == '\\' && active == '"' {
+                    match chars.next() {
+                        Some(escaped) => current.push(escaped),
+                        None => {
+                            return Err(CommandParseError::InvalidMetaArgument(
+                                "trailing escape in quoted argument".to_string(),
+                            ));
+                        }
+                    }
+                } else {
+                    current.push(character);
+                }
+            }
+            None => {
+                if character == '"' || character == '\'' {
+                    quote = Some(character);
+                    in_token = true;
+                } else if character.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if character == '\\' {
+                    match chars.next() {
+                        Some(escaped) => {
+                            current.push(escaped);
+                            in_token = true;
+                        }
+                        None => {
+                            return Err(CommandParseError::InvalidMetaArgument(
+                                "trailing escape in argument".to_string(),
+                            ));
+                        }
+                    }
+                } else {
+                    current.push(character);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(CommandParseError::InvalidMetaArgument(
+            "unterminated quoted argument".to_string(),
+        ));
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    Ok(tokens)
+}
+
+fn expect_meta_no_args(name: &str, args: &[String]) -> Result<(), CommandParseError> {
+    if args.is_empty() {
+        Ok(())
+    } else {
+        Err(CommandParseError::UnexpectedArguments(name.to_string()))
+    }
+}
+
+fn parse_meta_set(args: &[String]) -> Result<MetaCommand, CommandParseError> {
+    let Some(field_name) = args.first() else {
+        return Err(CommandParseError::MissingArgument(
+            "/meta set <title|description|author|rating> <value>",
+        ));
+    };
+    let Some(field) = EditableField::parse(field_name) else {
+        return Err(CommandParseError::InvalidMetaArgument(format!(
+            "unknown field '{field_name}'"
+        )));
+    };
+    if field == EditableField::Tags {
+        return Err(CommandParseError::InvalidMetaArgument(
+            "field 'tags' requires /meta tag add|remove".to_string(),
+        ));
+    }
+    if field == EditableField::Rating {
+        let Some(raw) = args.get(1) else {
+            return Err(CommandParseError::MissingArgument("/meta set rating <0-5>"));
+        };
+        if args.len() > 2 {
+            return Err(CommandParseError::UnexpectedArguments(
+                "meta set rating".to_string(),
+            ));
+        }
+        let value = raw.parse::<i64>().map_err(|_| {
+            CommandParseError::InvalidMetaArgument(format!("invalid rating '{raw}'"))
+        })?;
+        if !(0..=5).contains(&value) {
+            return Err(CommandParseError::InvalidMetaArgument(format!(
+                "rating must be between 0 and 5, got {raw}"
+            )));
+        }
+        return Ok(MetaCommand::SetRating(value as u8));
+    }
+    let Some(value) = args.get(1) else {
+        return Err(CommandParseError::MissingArgument(
+            "/meta set <title|description|author> \"<value>\"",
+        ));
+    };
+    if args.len() > 2 {
+        return Err(CommandParseError::UnexpectedArguments(
+            "meta set".to_string(),
+        ));
+    }
+    Ok(MetaCommand::Set {
+        field,
+        value: value.clone(),
+    })
+}
+
+fn parse_meta_tag(args: &[String]) -> Result<MetaCommand, CommandParseError> {
+    let Some(action) = args.first() else {
+        return Err(CommandParseError::MissingArgument(
+            "/meta tag add <tag>|remove <tag>",
+        ));
+    };
+    let normalized_action = action.to_ascii_lowercase();
+    if normalized_action != "add" && normalized_action != "remove" {
+        return Err(CommandParseError::UnknownCommand(format!(
+            "meta tag {normalized_action}"
+        )));
+    }
+    let Some(tag) = args.get(1) else {
+        return Err(CommandParseError::MissingArgument(
+            "/meta tag add <tag>|remove <tag>",
+        ));
+    };
+    if args.len() > 2 {
+        return Err(CommandParseError::UnexpectedArguments(format!(
+            "meta tag {normalized_action}"
+        )));
+    }
+    if tag.trim().is_empty() {
+        return Err(CommandParseError::InvalidMetaArgument(
+            "tag must not be empty".to_string(),
+        ));
+    }
+    if normalized_action == "add" {
+        Ok(MetaCommand::TagAdd(tag.clone()))
+    } else {
+        Ok(MetaCommand::TagRemove(tag.clone()))
+    }
+}
+
+fn parse_meta_unset(args: &[String]) -> Result<MetaCommand, CommandParseError> {
+    let Some(field_name) = args.first() else {
+        return Err(CommandParseError::MissingArgument(
+            "/meta unset <title|description|author|tags|rating>",
+        ));
+    };
+    if args.len() > 1 {
+        return Err(CommandParseError::UnexpectedArguments(
+            "meta unset".to_string(),
+        ));
+    }
+    let Some(field) = EditableField::parse(field_name) else {
+        return Err(CommandParseError::InvalidMetaArgument(format!(
+            "unknown field '{field_name}'"
+        )));
+    };
+    Ok(MetaCommand::Unset(field))
 }
 
 /// Parse an `/ocr on|off|list|use <scheme>` command.
@@ -496,6 +729,146 @@ mod tests {
             Err(CommandParseError::UnknownCommand("next".to_string()))
         );
         assert_eq!(parse_meta_command("/"), Err(CommandParseError::Empty));
+    }
+
+    #[test]
+    fn parses_meta_edit_commands_and_quoted_values() {
+        assert_eq!(
+            parse_meta_command("/meta set title \"Hello World\""),
+            Ok(MetaCommand::Set {
+                field: EditableField::Title,
+                value: "Hello World".to_string()
+            })
+        );
+        assert_eq!(
+            parse_meta_command("/meta set description 'A long text'"),
+            Ok(MetaCommand::Set {
+                field: EditableField::Description,
+                value: "A long text".to_string()
+            })
+        );
+        assert_eq!(
+            parse_meta_command("/meta set author \"Alice\""),
+            Ok(MetaCommand::Set {
+                field: EditableField::Author,
+                value: "Alice".to_string()
+            })
+        );
+        assert_eq!(
+            parse_meta_command("/meta set rating 4"),
+            Ok(MetaCommand::SetRating(4))
+        );
+        assert_eq!(
+            parse_meta_command("/meta set rating 0"),
+            Ok(MetaCommand::SetRating(0))
+        );
+        assert_eq!(
+            parse_meta_command("/meta set rating 5"),
+            Ok(MetaCommand::SetRating(5))
+        );
+        assert_eq!(
+            parse_meta_command("/meta tag add \"my tag\""),
+            Ok(MetaCommand::TagAdd("my tag".to_string()))
+        );
+        assert_eq!(
+            parse_meta_command("/meta tag remove night"),
+            Ok(MetaCommand::TagRemove("night".to_string()))
+        );
+        assert_eq!(
+            parse_meta_command("/meta unset title"),
+            Ok(MetaCommand::Unset(EditableField::Title))
+        );
+        assert_eq!(
+            parse_meta_command("/meta unset tags"),
+            Ok(MetaCommand::Unset(EditableField::Tags))
+        );
+        assert_eq!(parse_meta_command("/meta diff"), Ok(MetaCommand::Diff));
+        assert_eq!(
+            parse_meta_command("/meta apply"),
+            Ok(MetaCommand::Apply { dry_run: false })
+        );
+        assert_eq!(
+            parse_meta_command("/meta apply --dry-run"),
+            Ok(MetaCommand::Apply { dry_run: true })
+        );
+        assert_eq!(parse_meta_command("/meta discard"), Ok(MetaCommand::Discard));
+        assert_eq!(parse_meta_command("/meta undo"), Ok(MetaCommand::Undo));
+        assert_eq!(
+            parse_command_bar("/meta apply --dry-run"),
+            Ok(CommandBarCommand::Meta(MetaCommand::Apply {
+                dry_run: true
+            }))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_meta_edit_forms_and_rating_out_of_range() {
+        for input in [
+            "/meta set rating 6",
+            "/meta set rating -1",
+            "/meta set rating abc",
+            "/meta set rating 3.5",
+        ] {
+            assert!(
+                matches!(
+                    parse_meta_command(input),
+                    Err(CommandParseError::InvalidMetaArgument(_))
+                ),
+                "input {input:?} should reject rating"
+            );
+        }
+        assert_eq!(
+            parse_meta_command("/meta set rating"),
+            Err(CommandParseError::MissingArgument("/meta set rating <0-5>"))
+        );
+        assert_eq!(
+            parse_meta_command("/meta set title"),
+            Err(CommandParseError::MissingArgument(
+                "/meta set <title|description|author> \"<value>\""
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta set title a b"),
+            Err(CommandParseError::UnexpectedArguments(
+                "meta set".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta set tags \"a\""),
+            Err(CommandParseError::InvalidMetaArgument(
+                "field 'tags' requires /meta tag add|remove".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta set title \"unterminated"),
+            Err(CommandParseError::InvalidMetaArgument(
+                "unterminated quoted argument".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta tag add"),
+            Err(CommandParseError::MissingArgument(
+                "/meta tag add <tag>|remove <tag>"
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta tag add a b"),
+            Err(CommandParseError::UnexpectedArguments(
+                "meta tag add".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta unset unknown"),
+            Err(CommandParseError::InvalidMetaArgument(
+                "unknown field 'unknown'".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta apply --other"),
+            Err(CommandParseError::InvalidMetaArgument(
+                "unknown /meta apply option: --other".to_string()
+            ))
+        );
     }
 
     #[test]

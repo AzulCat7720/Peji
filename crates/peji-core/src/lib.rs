@@ -5,6 +5,7 @@
 
 mod command;
 mod metadata;
+mod metadata_edit;
 pub mod ocr;
 mod page;
 mod pdf_text;
@@ -18,7 +19,12 @@ pub use command::{
 };
 pub use metadata::{
     ExifInfo, FileBasicInfo, FileMetadata, GpsInfo, IptcInfo, MAX_METADATA_BLOCK_BYTES,
-    MetadataError, MetadataField, MetadataSection, XmpInfo, parse_metadata, read_metadata,
+    MetadataError, MetadataField, MetadataSection, MetadataSource, XmpInfo, XmpSources,
+    parse_metadata, read_metadata, sidecar_path_for,
+};
+pub use metadata_edit::{
+    ApplyOutcome, Change, EditableField, EditableMetadata, MetadataEditError, MetadataEditor,
+    MetadataPatch, UndoOutcome, UndoRecord, merge_sidecar_xmp,
 };
 pub use ocr::{
     CroppedOcrRegion, DEFAULT_OCR_CONFIDENCE_THRESHOLD, FakeOcrBackend, OcrBackend,
