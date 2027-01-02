@@ -8,8 +8,9 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-/// Extensions supported by the Tier 1 raster viewer (matched case-insensitively).
-pub const TIER1_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+/// Extensions supported by the Tier 1 viewer (raster + static vector SVG/SVGZ),
+/// matched case-insensitively.
+pub const TIER1_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "svg", "svgz"];
 
 /// Returns `true` when `path` has a Tier 1 extension, ignoring ASCII case.
 pub fn is_tier1_path(path: &Path) -> bool {
@@ -209,6 +210,7 @@ mod tests {
     fn filters_tier1_extensions_case_insensitively() {
         let entries = paths(&[
             "a.png", "b.PNG", "c.jpg", "d.JPEG", "e.webp", "f.WebP", "g.gif", "h.txt", "i.svg",
+            "j.SVGZ",
         ]);
         let playlist = Playlist::new(entries, Some(Path::new("a.png")));
         let names: Vec<String> = playlist
@@ -218,8 +220,23 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["a.png", "b.PNG", "c.jpg", "d.JPEG", "e.webp", "f.WebP"]
+            [
+                "a.png", "b.PNG", "c.jpg", "d.JPEG", "e.webp", "f.WebP", "i.svg", "j.SVGZ"
+            ]
         );
+    }
+
+    #[test]
+    fn navigates_to_svg_and_svgz_neighbors_in_same_directory() {
+        let entries = paths(&["a.png", "b.svg", "c.svgz", "d.jpg"]);
+        let mut playlist = Playlist::new(entries, Some(Path::new("a.png")));
+
+        assert!(playlist.next_image());
+        assert_eq!(playlist.current_path(), Some(Path::new("b.svg")));
+        assert!(playlist.next_image());
+        assert_eq!(playlist.current_path(), Some(Path::new("c.svgz")));
+        assert!(playlist.previous_image());
+        assert_eq!(playlist.current_path(), Some(Path::new("b.svg")));
     }
 
     #[test]

@@ -11,3 +11,10 @@ peji-core = { path = "../peji-core" }
 eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 # Tier 1 raster formats only; keep default formats (AVIF/TIFF/GIF/...) disabled.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+# SVG/SVGZ rendering. Text and SVGZ are required; fontdb lets us inject the
+# system CJK font found by `platform/` instead of scanning all system fonts.
+resvg = { version = "0.51", default-features = false, features = ["text", "svgz", "fontdb"] }
+
+[dev-dependencies]
+# Used only by tests to synthesize gzip-compressed SVGZ fixtures.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

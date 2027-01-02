@@ -1,16 +1,27 @@
 mod fonts;
 mod image_source;
 mod platform;
+mod svg_source;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 use core_types::{Command, DocPoint, DocSize, DocToViewMatrix, ViewPoint};
 use eframe::egui;
 use image_source::{DecodedImage, load_raster};
 use peji_core::{Playlist, Viewport, parse_command};
+use svg_source::{
+    INITIAL_SVG_SCALE, SvgDocument, is_svg_path, load_svg_document, plan_svg_render,
+    render_svg_document,
+};
 
 const COMMAND_HINT: &str = "next | prev | zoom <factor> | fit | rot | quit";
+
+/// Wait until zoom input settles before re-rasterizing an SVG. The timer is
+/// driven by `request_repaint_after`, so the app stays idle when not zooming.
+const SVG_RERENDER_DEBOUNCE: Duration = Duration::from_millis(180);
 
 fn main() -> eframe::Result {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
@@ -52,21 +63,41 @@ impl CommandBar {
 
 struct LoadedImage {
     texture: egui::TextureHandle,
+    /// Logical document size in `DocSpace`.
     size: DocSize,
+    /// Pixel dimensions of the texture currently uploaded to the GPU.
+    pixel_width: u32,
+    pixel_height: u32,
+    /// Present for SVG documents so they can be re-rasterized on zoom.
+    svg: Option<Arc<SvgDocument>>,
+    /// Friendly notice such as the SVG pixel-limit warning.
+    notice: Option<String>,
+}
+
+enum JobOutcome {
+    Document {
+        image: DecodedImage,
+        size: DocSize,
+        svg: Option<Arc<SvgDocument>>,
+        notice: Option<String>,
+    },
+    Rerender {
+        image: DecodedImage,
+        notice: Option<String>,
+    },
 }
 
 struct LoadResult {
     id: u64,
     path: PathBuf,
-    result: Result<DecodedImage, String>,
+    outcome: Result<JobOutcome, String>,
 }
 
-/// Decodes images on a worker thread so the UI thread never blocks on heavy
-/// raster decoding. Completion requests one repaint; there is no per-frame
-/// polling repaint while idle.
+/// Decodes documents and rasterizes SVGs on worker threads so the UI thread
+/// never blocks on heavy decoding or vector rendering. Completion requests one
+/// repaint; there is no per-frame polling repaint while idle.
 struct ImageLoader {
     next_id: u64,
-    pending_id: Option<u64>,
     sender: Sender<LoadResult>,
     receiver: Receiver<LoadResult>,
 }
@@ -76,35 +107,78 @@ impl ImageLoader {
         let (sender, receiver) = mpsc::channel();
         Self {
             next_id: 0,
-            pending_id: None,
             sender,
             receiver,
         }
     }
 
-    fn request(&mut self, path: PathBuf, ctx: &egui::Context) {
+    fn next_id(&mut self) -> u64 {
         self.next_id += 1;
-        let id = self.next_id;
-        self.pending_id = Some(id);
+        self.next_id
+    }
+
+    fn request_document(&mut self, path: PathBuf, ctx: &egui::Context) -> u64 {
+        let id = self.next_id();
         let sender = self.sender.clone();
         let repaint_ctx = ctx.clone();
 
         std::thread::spawn(move || {
-            let result = load_raster(&path).map_err(|error| error.to_string());
-            let _ = sender.send(LoadResult { id, path, result });
+            let outcome = load_document(&path);
+            let _ = sender.send(LoadResult { id, path, outcome });
             repaint_ctx.request_repaint();
         });
+        id
     }
 
-    fn take_completed(&mut self) -> Option<LoadResult> {
-        let mut completed = None;
-        while let Ok(result) = self.receiver.try_recv() {
-            if self.pending_id == Some(result.id) {
-                self.pending_id = None;
-                completed = Some(result);
-            }
-        }
-        completed
+    fn request_svg_rerender(
+        &mut self,
+        path: PathBuf,
+        document: Arc<SvgDocument>,
+        scale: f64,
+        ctx: &egui::Context,
+    ) -> u64 {
+        let id = self.next_id();
+        let sender = self.sender.clone();
+        let repaint_ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let outcome = render_svg_document(&document, scale)
+                .map(|render| JobOutcome::Rerender {
+                    image: render.image,
+                    notice: render.notice,
+                })
+                .map_err(|error| error.to_string());
+            let _ = sender.send(LoadResult { id, path, outcome });
+            repaint_ctx.request_repaint();
+        });
+        id
+    }
+
+    fn drain_completed(&mut self) -> Vec<LoadResult> {
+        self.receiver.try_iter().collect()
+    }
+}
+
+fn load_document(path: &Path) -> Result<JobOutcome, String> {
+    if is_svg_path(path) {
+        let (document, render) =
+            load_svg_document(path, INITIAL_SVG_SCALE).map_err(|error| error.to_string())?;
+        let size = document.size();
+        Ok(JobOutcome::Document {
+            image: render.image,
+            size,
+            svg: Some(document),
+            notice: render.notice,
+        })
+    } else {
+        let image = load_raster(path).map_err(|error| error.to_string())?;
+        let size = DocSize::new(f64::from(image.width), f64::from(image.height));
+        Ok(JobOutcome::Document {
+            image,
+            size,
+            svg: None,
+            notice: None,
+        })
     }
 }
 
@@ -116,6 +190,10 @@ struct PejiApp {
     loader: ImageLoader,
     command_bar: CommandBar,
     pending_commands: Vec<Command>,
+    pending_document_id: Option<u64>,
+    pending_rerender_id: Option<u64>,
+    last_svg_zoom_scale: Option<f64>,
+    svg_rerender_due: Option<Instant>,
 }
 
 impl PejiApp {
@@ -124,11 +202,12 @@ impl PejiApp {
 
         let mut playlist = Playlist::default();
         let mut loader = ImageLoader::new();
+        let mut pending_document_id = None;
 
         if let Some(path) = path {
             let entries = scan_directory(&path);
             playlist = Playlist::new(entries, Some(&path));
-            loader.request(path, &cc.egui_ctx);
+            pending_document_id = Some(loader.request_document(path, &cc.egui_ctx));
         }
 
         Self {
@@ -139,31 +218,80 @@ impl PejiApp {
             loader,
             command_bar: CommandBar::default(),
             pending_commands: Vec::new(),
+            pending_document_id,
+            pending_rerender_id: None,
+            last_svg_zoom_scale: None,
+            svg_rerender_due: None,
         }
     }
 
     fn poll_loader(&mut self, ctx: &egui::Context) {
-        if let Some(result) = self.loader.take_completed() {
-            self.accept_load_result(result, ctx);
+        for result in self.loader.drain_completed() {
+            if self.pending_document_id == Some(result.id) {
+                self.pending_document_id = None;
+                self.accept_document_result(result, ctx);
+            } else if self.pending_rerender_id == Some(result.id) {
+                self.pending_rerender_id = None;
+                self.accept_rerender_result(result, ctx);
+            }
         }
     }
 
-    fn accept_load_result(&mut self, result: LoadResult, ctx: &egui::Context) {
-        match result.result {
-            Ok(decoded) => {
-                let size = DocSize::new(f64::from(decoded.width), f64::from(decoded.height));
-                let color_image = to_color_image(&decoded);
+    fn accept_document_result(&mut self, result: LoadResult, ctx: &egui::Context) {
+        match result.outcome {
+            Ok(JobOutcome::Document {
+                image,
+                size,
+                svg,
+                notice,
+            }) => {
+                let color_image = to_color_image(&image);
                 let name = format!("peji-image-{}-{}", result.id, result.path.to_string_lossy());
-                let texture =
-                    ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR);
-                self.image = Some(LoadedImage { texture, size });
+                let texture = ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR);
+                self.image = Some(LoadedImage {
+                    texture,
+                    size,
+                    pixel_width: image.width,
+                    pixel_height: image.height,
+                    svg,
+                    notice,
+                });
                 self.viewport = None;
                 self.error = None;
+                self.pending_rerender_id = None;
+                self.last_svg_zoom_scale = None;
+                self.svg_rerender_due = None;
             }
+            Ok(JobOutcome::Rerender { .. }) => {}
             Err(message) => {
                 self.image = None;
                 self.viewport = None;
                 self.error = Some(message);
+                self.pending_rerender_id = None;
+                self.last_svg_zoom_scale = None;
+                self.svg_rerender_due = None;
+            }
+        }
+    }
+
+    fn accept_rerender_result(&mut self, result: LoadResult, ctx: &egui::Context) {
+        match result.outcome {
+            Ok(JobOutcome::Rerender { image, notice }) => {
+                if let Some(loaded) = self.image.as_mut().filter(|loaded| loaded.svg.is_some()) {
+                    let color_image = to_color_image(&image);
+                    let name = format!("peji-svg-{}-{}x{}", result.id, image.width, image.height);
+                    let texture = ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR);
+                    loaded.texture = texture;
+                    loaded.pixel_width = image.width;
+                    loaded.pixel_height = image.height;
+                    loaded.notice = notice;
+                }
+            }
+            Ok(JobOutcome::Document { .. }) => {}
+            Err(message) => {
+                if let Some(loaded) = self.image.as_mut().filter(|loaded| loaded.svg.is_some()) {
+                    loaded.notice = Some(format!("SVG re-render failed: {message}"));
+                }
             }
         }
     }
@@ -172,9 +300,75 @@ impl PejiApp {
         self.image = None;
         self.viewport = None;
         self.error = None;
+        self.pending_rerender_id = None;
+        self.last_svg_zoom_scale = None;
+        self.svg_rerender_due = None;
         if let Some(path) = self.playlist.current_path().map(Path::to_path_buf) {
-            self.loader.request(path, ctx);
+            self.pending_document_id = Some(self.loader.request_document(path, ctx));
         }
+    }
+
+    /// Re-rasterize the current SVG after zoom input settles.
+    ///
+    /// Strategy: render at `max(1, viewport_scale * pixels_per_point)` device
+    /// pixels per `DocSpace` unit, which keeps the texture at least 1:1 when
+    /// zoomed in and never shrinks the base 1x render when zoomed out. Whenever
+    /// that target changes we reset a short debounce timer; zooming/panning
+    /// keeps the old texture sharp enough for immediate feedback, and once the
+    /// timer fires we spawn a background render only if the target contains
+    /// more pixels than the texture currently on screen. Results carry job ids
+    /// so stale renders finishing after a newer request are discarded.
+    fn update_svg_rerender(&mut self, ctx: &egui::Context, doc_size: DocSize) {
+        let Some(image) = self.image.as_ref() else {
+            return;
+        };
+        let Some(document) = image.svg.clone() else {
+            self.last_svg_zoom_scale = None;
+            self.svg_rerender_due = None;
+            return;
+        };
+        let current_width = image.pixel_width;
+        let current_height = image.pixel_height;
+        let Some(viewport) = self.viewport else {
+            return;
+        };
+
+        let pixels_per_point = f64::from(ctx.pixels_per_point());
+        let effective_scale = (viewport.scale() * pixels_per_point).max(1.0);
+        let Ok(plan) = plan_svg_render(doc_size, effective_scale) else {
+            return;
+        };
+        let current_pixels = u64::from(current_width) * u64::from(current_height);
+        let target_pixels = u64::from(plan.width) * u64::from(plan.height);
+        let needs_upgrade = target_pixels > current_pixels;
+
+        if self.last_svg_zoom_scale != Some(effective_scale) {
+            self.last_svg_zoom_scale = Some(effective_scale);
+            self.svg_rerender_due = needs_upgrade.then(|| Instant::now() + SVG_RERENDER_DEBOUNCE);
+        }
+
+        let Some(due) = self.svg_rerender_due else {
+            return;
+        };
+        let now = Instant::now();
+        if now < due {
+            ctx.request_repaint_after(due - now);
+            return;
+        }
+        self.svg_rerender_due = None;
+        if !needs_upgrade {
+            return;
+        }
+
+        let path = self
+            .playlist
+            .current_path()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let id = self
+            .loader
+            .request_svg_rerender(path, document, effective_scale, ctx);
+        self.pending_rerender_id = Some(id);
     }
 
     fn apply_command(&mut self, command: Command, view_size: DocSize, ctx: &egui::Context) {
@@ -367,6 +561,15 @@ impl PejiApp {
                 self.apply_command(command, view_size, ui.ctx());
             }
 
+            if valid_view && let Some(size) = self.image.as_ref().map(|image| image.size) {
+                if self.viewport.is_none() {
+                    let mut viewport = Viewport::new();
+                    viewport.fit(size, view_size);
+                    self.viewport = Some(viewport);
+                }
+                self.update_svg_rerender(ui.ctx(), size);
+            }
+
             if let Some(image) = &self.image {
                 if valid_view {
                     let size = image.size;
@@ -416,6 +619,10 @@ impl PejiApp {
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let notice = self
+            .image
+            .as_ref()
+            .and_then(|image| image.notice.as_deref());
 
         egui::Area::new(egui::Id::unique("peji_location"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
@@ -423,6 +630,10 @@ impl PejiApp {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.label(format!("{index} / {total}"));
                     ui.label(file_name);
+                    if let Some(notice) = notice {
+                        ui.set_max_width(360.0);
+                        ui.label(egui::RichText::new(notice).color(ui.visuals().warn_fg_color));
+                    }
                 });
             });
     }
