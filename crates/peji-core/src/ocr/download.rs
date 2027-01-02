@@ -48,6 +48,17 @@ pub fn download_and_install_plan(
     plan: &OcrPlan,
     progress: &mut dyn FnMut(OcrDownloadProgress),
 ) -> Result<(), OcrError> {
+    download_and_install_plan_cancellable(models_root, plan, progress, &|| false)
+}
+
+/// Same as [`download_and_install_plan`], but polls `cancelled` between chunks
+/// and aborts cleanly (temporary files removed, no checksum-failed marker).
+pub fn download_and_install_plan_cancellable(
+    models_root: &Path,
+    plan: &OcrPlan,
+    progress: &mut dyn FnMut(OcrDownloadProgress),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), OcrError> {
     let total_bytes = plan.total_size_bytes();
     let dir = plan_directory(models_root, plan);
     fs::create_dir_all(&dir).map_err(|error| OcrError::Io {
@@ -64,6 +75,9 @@ pub fn download_and_install_plan(
     let mut downloaded_total = 0_u64;
     let result = (|| -> Result<(), OcrError> {
         for file in &plan.files {
+            if cancelled() {
+                return Err(OcrError::Cancelled(plan.id.clone()));
+            }
             let part_path = dir.join(format!("{}{}", file.file_name, PART_SUFFIX));
             let on_chunk = &mut |chunk_bytes: u64| {
                 downloaded_total = downloaded_total.saturating_add(chunk_bytes);
@@ -72,13 +86,18 @@ pub fn download_and_install_plan(
                     total_bytes,
                 });
             };
-            let (size, actual_sha) = match download_url_to_file(&file.url, &part_path, on_chunk) {
-                Ok(result) => result,
-                Err(error) => {
-                    let _ = fs::remove_file(&part_path);
-                    return Err(error);
-                }
-            };
+            let (size, actual_sha) =
+                match download_url_to_file(&file.url, &part_path, on_chunk, cancelled) {
+                    Ok(result) => result,
+                    Err(OcrError::Cancelled(_)) => {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(OcrError::Cancelled(plan.id.clone()));
+                    }
+                    Err(error) => {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(error);
+                    }
+                };
 
             if size != file.size_bytes {
                 let _ = fs::remove_file(&part_path);
@@ -101,6 +120,10 @@ pub fn download_and_install_plan(
                 };
                 write_checksum_failed_marker(&dir, &error.to_string())?;
                 return Err(error);
+            }
+            if cancelled() {
+                let _ = fs::remove_file(&part_path);
+                return Err(OcrError::Cancelled(plan.id.clone()));
             }
         }
 
@@ -134,13 +157,14 @@ fn download_url_to_file(
     url: &str,
     dest: &Path,
     on_chunk: &mut dyn FnMut(u64),
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(u64, String), OcrError> {
     if let Some(local_path) = url.strip_prefix("file://") {
         let file = File::open(local_path).map_err(|error| OcrError::Io {
             path: PathBuf::from(local_path),
             message: error.to_string(),
         })?;
-        return copy_stream_to_part(file, dest, local_path, false, on_chunk);
+        return copy_stream_to_part(file, dest, local_path, false, on_chunk, cancelled);
     }
     if url.starts_with("http://") || url.starts_with("https://") {
         let agent = ureq::AgentBuilder::new()
@@ -157,7 +181,14 @@ fn download_url_to_file(
                 message: transport.to_string(),
             },
         })?;
-        return copy_stream_to_part(response.into_reader(), dest, url, true, on_chunk);
+        return copy_stream_to_part(
+            response.into_reader(),
+            dest,
+            url,
+            true,
+            on_chunk,
+            cancelled,
+        );
     }
     Err(OcrError::Config(format!(
         "unsupported OCR download URL '{url}' (expected http://, https:// or file://)"
@@ -170,6 +201,7 @@ fn copy_stream_to_part(
     source: &str,
     source_is_network: bool,
     on_chunk: &mut dyn FnMut(u64),
+    cancelled: &dyn Fn() -> bool,
 ) -> Result<(u64, String), OcrError> {
     let mut file = File::create(dest).map_err(|error| OcrError::Io {
         path: dest.to_path_buf(),
@@ -180,6 +212,10 @@ fn copy_stream_to_part(
     let mut total = 0_u64;
 
     loop {
+        if cancelled() {
+            let _ = fs::remove_file(dest);
+            return Err(OcrError::Cancelled(source.to_string()));
+        }
         let read = match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(read) => read,

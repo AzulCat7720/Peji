@@ -28,11 +28,13 @@ use pdf_source::{
 use peji_core::{
     Action, CommandBarCommand, CommandHistory, CommandLineEditor, CompletionSession,
     ConfigCommand, FileMetadata, HelpCommand, HistoryNavigator, KeyBinding, KeyCode, LoadedConfig,
-    MetaCommand, MetadataEditError, MetadataEditor, MetadataPatch, MetadataSource,
-    NavigationCommand, OcrCommand, OcrError, OcrService, OperationKind, OperationOutcome,
-    PageCursor, Playlist, TextSelection, UndoRecord, Viewport, WritebackManager, completion_candidates,
-    crop_doc_region, help_overview, help_topic, is_tier1_path, load_config,
-    parse_command_bar_with_aliases, view_to_doc, write_default_config,
+    MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT, MetaCommand, MetadataEditError, MetadataEditor,
+    MetadataPatch, MetadataSource, NavigationCommand, OcrCommand, OcrError, OcrPlanStatus,
+    OcrService, OcrUseOutcome, OperationKind, OperationOutcome, PageCursor, Playlist, TextSelection, UndoRecord,
+    Viewport, WritebackManager, completion_candidates, crop_doc_region, format_size,
+    help_overview, help_topic, is_tier1_path, load_config, parse_command_bar_with_aliases,
+    remove_alias, reset_all_keybindings, reset_keybinding, save_alias, set_history_limit,
+    set_keybinding, set_metadata_backup, view_to_doc, write_default_config,
 };
 use render_plan::plan_render;
 use svg_source::{
@@ -143,6 +145,94 @@ fn egui_key_for(key: KeyCode) -> Option<egui::Key> {
     })
 }
 
+/// Reverse translation used by the settings key recorder.
+fn key_code_from_egui(key: egui::Key) -> Option<KeyCode> {
+    Some(match key {
+        egui::Key::A => KeyCode::Char('A'),
+        egui::Key::B => KeyCode::Char('B'),
+        egui::Key::C => KeyCode::Char('C'),
+        egui::Key::D => KeyCode::Char('D'),
+        egui::Key::E => KeyCode::Char('E'),
+        egui::Key::F => KeyCode::Char('F'),
+        egui::Key::G => KeyCode::Char('G'),
+        egui::Key::H => KeyCode::Char('H'),
+        egui::Key::I => KeyCode::Char('I'),
+        egui::Key::J => KeyCode::Char('J'),
+        egui::Key::K => KeyCode::Char('K'),
+        egui::Key::L => KeyCode::Char('L'),
+        egui::Key::M => KeyCode::Char('M'),
+        egui::Key::N => KeyCode::Char('N'),
+        egui::Key::O => KeyCode::Char('O'),
+        egui::Key::P => KeyCode::Char('P'),
+        egui::Key::Q => KeyCode::Char('Q'),
+        egui::Key::R => KeyCode::Char('R'),
+        egui::Key::S => KeyCode::Char('S'),
+        egui::Key::T => KeyCode::Char('T'),
+        egui::Key::U => KeyCode::Char('U'),
+        egui::Key::V => KeyCode::Char('V'),
+        egui::Key::W => KeyCode::Char('W'),
+        egui::Key::X => KeyCode::Char('X'),
+        egui::Key::Y => KeyCode::Char('Y'),
+        egui::Key::Z => KeyCode::Char('Z'),
+        egui::Key::Num0 => KeyCode::Char('0'),
+        egui::Key::Num1 => KeyCode::Char('1'),
+        egui::Key::Num2 => KeyCode::Char('2'),
+        egui::Key::Num3 => KeyCode::Char('3'),
+        egui::Key::Num4 => KeyCode::Char('4'),
+        egui::Key::Num5 => KeyCode::Char('5'),
+        egui::Key::Num6 => KeyCode::Char('6'),
+        egui::Key::Num7 => KeyCode::Char('7'),
+        egui::Key::Num8 => KeyCode::Char('8'),
+        egui::Key::Num9 => KeyCode::Char('9'),
+        egui::Key::Plus => KeyCode::Char('+'),
+        egui::Key::Minus => KeyCode::Char('-'),
+        egui::Key::Slash => KeyCode::Char('/'),
+        egui::Key::Comma => KeyCode::Char(','),
+        egui::Key::Period => KeyCode::Char('.'),
+        egui::Key::Semicolon => KeyCode::Char(';'),
+        egui::Key::Quote => KeyCode::Char('\''),
+        egui::Key::Equals => KeyCode::Char('='),
+        egui::Key::Backtick => KeyCode::Char('`'),
+        egui::Key::OpenBracket => KeyCode::Char('['),
+        egui::Key::CloseBracket => KeyCode::Char(']'),
+        egui::Key::Backslash => KeyCode::Char('\\'),
+        egui::Key::Colon => KeyCode::Char(':'),
+        egui::Key::Pipe => KeyCode::Char('|'),
+        egui::Key::Questionmark => KeyCode::Char('?'),
+        egui::Key::Exclamationmark => KeyCode::Char('!'),
+        egui::Key::OpenCurlyBracket => KeyCode::Char('{'),
+        egui::Key::CloseCurlyBracket => KeyCode::Char('}'),
+        egui::Key::Enter => KeyCode::Enter,
+        egui::Key::Escape => KeyCode::Escape,
+        egui::Key::Tab => KeyCode::Tab,
+        egui::Key::Backspace => KeyCode::Backspace,
+        egui::Key::Delete => KeyCode::Delete,
+        egui::Key::Insert => KeyCode::Insert,
+        egui::Key::Home => KeyCode::Home,
+        egui::Key::End => KeyCode::End,
+        egui::Key::PageUp => KeyCode::PageUp,
+        egui::Key::PageDown => KeyCode::PageDown,
+        egui::Key::ArrowUp => KeyCode::Up,
+        egui::Key::ArrowDown => KeyCode::Down,
+        egui::Key::ArrowLeft => KeyCode::Left,
+        egui::Key::ArrowRight => KeyCode::Right,
+        egui::Key::Space => KeyCode::Space,
+        egui::Key::F1 => KeyCode::F1,
+        egui::Key::F2 => KeyCode::F2,
+        egui::Key::F3 => KeyCode::F3,
+        egui::Key::F4 => KeyCode::F4,
+        egui::Key::F5 => KeyCode::F5,
+        egui::Key::F6 => KeyCode::F6,
+        egui::Key::F7 => KeyCode::F7,
+        egui::Key::F8 => KeyCode::F8,
+        egui::Key::F9 => KeyCode::F9,
+        egui::Key::F10 => KeyCode::F10,
+        egui::Key::F11 => KeyCode::F11,
+        egui::Key::F12 => KeyCode::F12,
+        _ => return None,
+    })
+}
+
 /// Map config `Ctrl` to egui's cross-platform COMMAND shortcut modifier,
 /// matching the pre-config `Ctrl+C` handling.
 fn egui_modifiers_for(binding: &KeyBinding) -> egui::Modifiers {
@@ -245,6 +335,32 @@ struct StatusMessage {
     fade_start: Instant,
     fade_duration: Duration,
     error: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsSection {
+    #[default]
+    General,
+    Ocr,
+    Keybindings,
+    Aliases,
+    About,
+}
+
+#[derive(Debug, Clone)]
+struct AliasEditRow {
+    original: String,
+    alias: String,
+    target: String,
+}
+
+enum OcrUiAction {
+    Download(String),
+    Use(String),
+    Cancel(String),
+    AskDelete(String),
+    ConfirmDelete(String),
+    CancelDelete,
 }
 
 struct LoadedImage {
@@ -468,6 +584,16 @@ struct PejiApp {
     history: CommandHistory,
     history_path: Option<PathBuf>,
     help_panel: Option<String>,
+    settings_open: bool,
+    settings_section: SettingsSection,
+    settings_history_draft: usize,
+    settings_recording_action: Option<Action>,
+    settings_alias_rows: Vec<AliasEditRow>,
+    settings_alias_new_name: String,
+    settings_alias_new_target: String,
+    settings_error: Option<String>,
+    settings_pending_delete_plan: Option<String>,
+    settings_ocr_was_downloading: bool,
     config_path: Option<PathBuf>,
     config: LoadedConfig,
     config_warning: Option<String>,
@@ -498,7 +624,7 @@ impl PejiApp {
 
         let ocr = platform::ocr_paths().map(OcrService::with_builtin_registry);
         let history_path = platform::history_file();
-        let history = match &history_path {
+        let mut history = match &history_path {
             Some(path) => match CommandHistory::load_from(path) {
                 Ok(history) => history,
                 Err(error) => {
@@ -533,6 +659,7 @@ impl PejiApp {
                 None => summary,
             });
         }
+        history.set_limit(config.general.history_limit);
 
         Self {
             playlist,
@@ -566,6 +693,16 @@ impl PejiApp {
             history,
             history_path,
             help_panel: None,
+            settings_open: false,
+            settings_section: SettingsSection::General,
+            settings_history_draft: config.general.history_limit,
+            settings_recording_action: None,
+            settings_alias_rows: Vec::new(),
+            settings_alias_new_name: String::new(),
+            settings_alias_new_target: String::new(),
+            settings_error: None,
+            settings_pending_delete_plan: None,
+            settings_ocr_was_downloading: false,
             config_path,
             config,
             config_warning,
@@ -2221,6 +2358,64 @@ impl PejiApp {
                 ),
             },
             ConfigCommand::Reload => self.reload_config(ctx),
+            ConfigCommand::Settings => self.open_settings(),
+        }
+    }
+
+    fn open_settings(&mut self) {
+        self.command_bar.close();
+        self.help_panel = None;
+        self.settings_open = true;
+        self.settings_recording_action = None;
+        self.settings_error = None;
+        self.settings_pending_delete_plan = None;
+        self.settings_history_draft = self.config.general.history_limit;
+        self.sync_alias_rows();
+    }
+
+    fn sync_alias_rows(&mut self) {
+        self.settings_alias_rows = self
+            .config
+            .aliases
+            .entries()
+            .map(|(alias, target)| AliasEditRow {
+                original: alias.to_string(),
+                alias: alias.to_string(),
+                target: target.to_string(),
+            })
+            .collect();
+    }
+
+    fn apply_loaded_config(&mut self, config: LoadedConfig) {
+        let history_limit = config.general.history_limit;
+        let summary = config.conflict_summary();
+        self.config = config;
+        self.config_warning = summary;
+        self.writeback_manager
+            .set_backup_enabled(self.config.metadata.backup);
+        self.history.set_limit(history_limit);
+        if let Some(path) = &self.history_path {
+            let _ = self.history.save_to(path);
+        }
+        if self.settings_open {
+            self.settings_history_draft = history_limit;
+            self.sync_alias_rows();
+        }
+    }
+
+    fn sync_config_from_disk(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        match load_config(&path) {
+            Ok(config) => {
+                self.apply_loaded_config(config);
+                self.settings_error = None;
+            }
+            Err(error) => {
+                self.settings_error = Some(format!("Config reload failed: {error}"));
+                self.set_status_error(format!("Config reload failed: {error}"), ctx);
+            }
         }
     }
 
@@ -2231,8 +2426,8 @@ impl PejiApp {
         };
         match load_config(&path) {
             Ok(config) => {
-                let summary = config.conflict_summary();
-                self.config = config;
+                self.apply_loaded_config(config);
+                let summary = self.config.conflict_summary();
                 self.config_warning = summary.clone();
                 if let Some(summary) = summary {
                     eprintln!("[peji] {summary}");
@@ -2251,6 +2446,700 @@ impl PejiApp {
                 self.config_warning = Some(message.clone());
                 self.set_status_with_duration(message, ctx, Duration::from_secs(15));
             }
+        }
+    }
+
+    fn settings_apply_metadata_backup(&mut self, backup: bool, ctx: &egui::Context) {
+        let Some(path) = self.config_path.clone() else {
+            self.settings_error = Some("配置目录不可用".to_string());
+            return;
+        };
+        match set_metadata_backup(&path, backup) {
+            Ok(config) => {
+                self.apply_loaded_config(config);
+                self.writeback_manager.set_backup_enabled(backup);
+                self.settings_error = None;
+                self.set_status(format!("已保存：metadata.backup = {backup}"), ctx);
+            }
+            Err(error) => self.settings_error = Some(error.to_string()),
+        }
+    }
+
+    fn settings_apply_history_limit(&mut self, limit: usize, ctx: &egui::Context) {
+        let Some(path) = self.config_path.clone() else {
+            self.settings_error = Some("配置目录不可用".to_string());
+            self.settings_history_draft = self.config.general.history_limit;
+            return;
+        };
+        match set_history_limit(&path, limit) {
+            Ok(config) => {
+                self.apply_loaded_config(config);
+                self.settings_error = None;
+                self.set_status(format!("已保存：history_limit = {limit}"), ctx);
+            }
+            Err(error) => {
+                self.settings_error = Some(error.to_string());
+                self.settings_history_draft = self.config.general.history_limit;
+            }
+        }
+    }
+
+    fn settings_record_binding(
+        &mut self,
+        action: Action,
+        binding: KeyBinding,
+        ctx: &egui::Context,
+    ) {
+        let Some(path) = self.config_path.clone() else {
+            self.settings_error = Some("配置目录不可用".to_string());
+            return;
+        };
+        match set_keybinding(&path, &self.config, action, binding) {
+            Ok(config) => {
+                self.apply_loaded_config(config);
+                self.settings_error = None;
+                self.set_status(format!("键位已保存：{} = {}", action.name(), binding), ctx);
+            }
+            Err(error) => {
+                self.settings_error = Some(format!("未保存：{error}"));
+            }
+        }
+    }
+
+    fn settings_reset_binding(&mut self, action: Action, ctx: &egui::Context) {
+        let Some(path) = self.config_path.clone() else {
+            self.settings_error = Some("配置目录不可用".to_string());
+            return;
+        };
+        match reset_keybinding(&path, action) {
+            Ok(config) => {
+                self.apply_loaded_config(config);
+                self.settings_recording_action = None;
+                self.settings_error = None;
+                self.set_status(format!("已恢复默认键位：{}", action.name()), ctx);
+            }
+            Err(error) => self.settings_error = Some(error.to_string()),
+        }
+    }
+
+    fn settings_reset_all_bindings(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.config_path.clone() else {
+            self.settings_error = Some("配置目录不可用".to_string());
+            return;
+        };
+        match reset_all_keybindings(&path) {
+            Ok(config) => {
+                self.apply_loaded_config(config);
+                self.settings_recording_action = None;
+                self.settings_error = None;
+                self.set_status("已恢复全部默认键位", ctx);
+            }
+            Err(error) => self.settings_error = Some(error.to_string()),
+        }
+    }
+
+    fn settings_save_alias_row(&mut self, index: usize, ctx: &egui::Context) {
+        let Some(row) = self.settings_alias_rows.get(index).cloned() else {
+            return;
+        };
+        let Some(path) = self.config_path.clone() else {
+            self.settings_error = Some("配置目录不可用".to_string());
+            return;
+        };
+        match save_alias(&path, Some(&row.original), &row.alias, &row.target) {
+            Ok(config) => {
+                self.apply_loaded_config(config);
+                self.settings_error = None;
+                self.set_status("命令别名已保存", ctx);
+            }
+            Err(error) => self.settings_error = Some(format!("未保存：{error}")),
+        }
+    }
+
+    fn settings_delete_alias_row(&mut self, index: usize, ctx: &egui::Context) {
+        let Some(row) = self.settings_alias_rows.get(index).cloned() else {
+            return;
+        };
+        let Some(path) = self.config_path.clone() else {
+            self.settings_error = Some("配置目录不可用".to_string());
+            return;
+        };
+        match remove_alias(&path, &row.original) {
+            Ok(config) => {
+                self.apply_loaded_config(config);
+                self.settings_error = None;
+                self.set_status(format!("已删除别名：{}", row.original), ctx);
+            }
+            Err(error) => self.settings_error = Some(error.to_string()),
+        }
+    }
+
+    fn settings_add_alias(&mut self, ctx: &egui::Context) {
+        let alias = self.settings_alias_new_name.trim().to_string();
+        let target = self.settings_alias_new_target.trim().to_string();
+        let Some(path) = self.config_path.clone() else {
+            self.settings_error = Some("配置目录不可用".to_string());
+            return;
+        };
+        match save_alias(&path, None, &alias, &target) {
+            Ok(config) => {
+                self.apply_loaded_config(config);
+                self.settings_alias_new_name.clear();
+                self.settings_alias_new_target.clear();
+                self.settings_error = None;
+                self.set_status("命令别名已添加", ctx);
+            }
+            Err(error) => self.settings_error = Some(format!("未添加：{error}")),
+        }
+    }
+
+    fn settings_apply_ocr_action(
+        &mut self,
+        action: OcrUiAction,
+        service: &OcrService,
+        ctx: &egui::Context,
+    ) {
+        match action {
+            OcrUiAction::Download(plan_id) => match service.download_plan(&plan_id) {
+                Ok(outcome) => {
+                    self.settings_error = None;
+                    let message = match outcome {
+                        OcrUseOutcome::DownloadStarted { plan_name, .. } => {
+                            format!("开始下载 OCR 方案：{plan_name}")
+                        }
+                        OcrUseOutcome::AlreadyDownloading { plan_name, .. } => {
+                            format!("OCR 方案正在下载：{plan_name}")
+                        }
+                        OcrUseOutcome::Selected { plan_name, .. } => {
+                            format!("OCR 当前方案：{plan_name}")
+                        }
+                    };
+                    self.set_status(message, ctx);
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(error) => self.settings_error = Some(error.to_string()),
+            },
+            OcrUiAction::Use(plan_id) => match service.use_plan(&plan_id) {
+                Ok(outcome) => {
+                    self.sync_config_from_disk(ctx);
+                    self.settings_error = None;
+                    let message = match outcome {
+                        OcrUseOutcome::Selected { plan_name, .. } => {
+                            format!("OCR 当前方案：{plan_name}")
+                        }
+                        OcrUseOutcome::DownloadStarted { plan_name, .. } => {
+                            format!("开始下载 OCR 方案：{plan_name}")
+                        }
+                        OcrUseOutcome::AlreadyDownloading { plan_name, .. } => {
+                            format!("OCR 方案正在下载：{plan_name}")
+                        }
+                    };
+                    self.set_status(message, ctx);
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(error) => self.settings_error = Some(error.to_string()),
+            },
+            OcrUiAction::Cancel(plan_id) => match service.cancel_download(&plan_id) {
+                Ok(message) => {
+                    self.settings_error = None;
+                    self.set_status(message, ctx);
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(error) => self.settings_error = Some(error.to_string()),
+            },
+            OcrUiAction::AskDelete(plan_id) => {
+                self.settings_pending_delete_plan = Some(plan_id);
+                self.settings_error = None;
+            }
+            OcrUiAction::CancelDelete => {
+                self.settings_pending_delete_plan = None;
+            }
+            OcrUiAction::ConfirmDelete(plan_id) => match service.remove_plan(&plan_id) {
+                Ok(message) => {
+                    self.settings_pending_delete_plan = None;
+                    self.sync_config_from_disk(ctx);
+                    self.settings_error = None;
+                    self.set_status(message, ctx);
+                }
+                Err(error) => self.settings_error = Some(error.to_string()),
+            },
+        }
+    }
+
+    fn process_settings_events(&mut self, ui: &mut egui::Ui) {
+        if let Some(action) = self.settings_recording_action {
+            let events = ui.input(|input| input.events.clone());
+            let mut captured = None;
+            let mut cancelled = false;
+            for event in events {
+                match event {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } => {
+                        if key == egui::Key::Escape
+                            && !modifiers.ctrl
+                            && !modifiers.command
+                            && !modifiers.alt
+                        {
+                            cancelled = true;
+                            break;
+                        }
+                        if let Some(code) = key_code_from_egui(key) {
+                            let ctrl = modifiers.command || modifiers.ctrl;
+                            captured =
+                                Some(KeyBinding::new(code, ctrl, modifiers.shift, modifiers.alt));
+                            break;
+                        }
+                    }
+                    egui::Event::Copy => {
+                        captured = Some(KeyBinding::new(KeyCode::Char('C'), true, false, false));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if cancelled || captured.is_some() {
+                ui.input_mut(|input| {
+                    input.events.retain(|event| {
+                        !matches!(
+                            event,
+                            egui::Event::Key { .. }
+                                | egui::Event::Text(_)
+                                | egui::Event::Paste(_)
+                        )
+                    });
+                });
+                self.settings_recording_action = None;
+                if cancelled {
+                    self.settings_error = None;
+                } else if let Some(binding) = captured {
+                    let ctx = ui.ctx().clone();
+                    self.settings_record_binding(action, binding, &ctx);
+                }
+            }
+            return;
+        }
+        if ui.input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+        }) {
+            self.settings_open = false;
+            self.settings_recording_action = None;
+            self.settings_pending_delete_plan = None;
+            self.settings_error = None;
+        }
+    }
+
+    fn draw_settings_general(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("通用");
+        ui.label("设置修改会立即写入 config.toml 并同步当前会话，无需 /reload。");
+        ui.add_space(8.0);
+        let mut backup = self.config.metadata.backup;
+        if ui
+            .checkbox(&mut backup, "元数据写回前创建 .peji-backup 备份")
+            .changed()
+        {
+            self.settings_apply_metadata_backup(backup, ctx);
+        }
+        ui.add_space(8.0);
+        ui.label("命令栏历史上限");
+        let response = ui.add(
+            egui::Slider::new(
+                &mut self.settings_history_draft,
+                MIN_HISTORY_LIMIT..=MAX_HISTORY_LIMIT,
+            )
+            .text("条"),
+        );
+        if (response.drag_stopped() || (response.changed() && !response.dragged()))
+            && self.settings_history_draft != self.config.general.history_limit
+        {
+            let limit = self.settings_history_draft;
+            self.settings_apply_history_limit(limit, ctx);
+        }
+        if let Some(path) = &self.config_path {
+            ui.add_space(10.0);
+            ui.label(egui::RichText::new("配置文件").strong());
+            ui.monospace(path.display().to_string());
+        }
+        if let Some(error) = &self.settings_error {
+            ui.add_space(6.0);
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+
+    fn draw_settings_ocr(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("OCR");
+        let Some(service) = self.ocr.clone() else {
+            ui.label("OCR 在当前平台不可用（无法确定配置目录）");
+            return;
+        };
+        let mut enabled = service.enabled();
+        if ui.checkbox(&mut enabled, "启用 OCR（总开关）").changed() {
+            match service.set_enabled(enabled) {
+                Ok(()) => {
+                    self.sync_config_from_disk(ctx);
+                    self.settings_error = None;
+                }
+                Err(error) => self.settings_error = Some(error.to_string()),
+            }
+        }
+        ui.add_space(6.0);
+        let listings = service.list_statuses_for_settings();
+        let any_downloading = listings
+            .iter()
+            .any(|item| matches!(item.status, OcrPlanStatus::Downloading { .. }));
+        let pending_delete = self.settings_pending_delete_plan.clone();
+        let mut actions = Vec::new();
+        if !enabled {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "OCR 已关闭：开启后可下载/切换方案。",
+            );
+        }
+        for item in &listings {
+            let plan = &item.plan;
+            ui.group(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(&plan.name);
+                    ui.monospace(format!("({})", plan.id));
+                    ui.label(format!("语言: {}", plan.languages.join(", ")));
+                    ui.label(format!("体积: {}", format_size(plan.total_size_bytes())));
+                });
+                if let Some(reason) = &plan.unavailable_reason {
+                    ui.colored_label(
+                        ui.visuals().warn_fg_color,
+                        format!("不可用: {reason}"),
+                    );
+                }
+                match &item.status {
+                    OcrPlanStatus::NotDownloaded => {
+                        ui.horizontal(|ui| {
+                            ui.label("状态: 未下载");
+                            if plan.is_available() && enabled && ui.button("下载").clicked() {
+                                actions.push(OcrUiAction::Download(plan.id.clone()));
+                            }
+                        });
+                    }
+                    OcrPlanStatus::Downloading {
+                        downloaded_bytes,
+                        total_bytes,
+                    } => {
+                        let fraction = if *total_bytes == 0 {
+                            0.0
+                        } else {
+                            (*downloaded_bytes).min(*total_bytes) as f32 / *total_bytes as f32
+                        };
+                        let percent = fraction * 100.0;
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::ProgressBar::new(fraction)
+                                    .desired_width(280.0)
+                                    .text(format!(
+                                        "下载中 {percent:.0}% ({}/{})",
+                                        format_size(*downloaded_bytes),
+                                        format_size(*total_bytes)
+                                    )),
+                            );
+                            if ui.button("取消").clicked() {
+                                actions.push(OcrUiAction::Cancel(plan.id.clone()));
+                            }
+                        });
+                    }
+                    OcrPlanStatus::Ready => {
+                        ui.horizontal(|ui| {
+                            ui.label("状态: 已就绪");
+                            if item.current {
+                                ui.label(
+                                    egui::RichText::new("当前方案")
+                                        .strong()
+                                        .color(ui.visuals().selection.bg_fill),
+                                );
+                            } else if ui.button("设为当前").clicked() {
+                                actions.push(OcrUiAction::Use(plan.id.clone()));
+                            }
+                            if ui.button("删除").clicked() {
+                                actions.push(OcrUiAction::AskDelete(plan.id.clone()));
+                            }
+                        });
+                    }
+                    OcrPlanStatus::ChecksumFailed => {
+                        ui.horizontal(|ui| {
+                            ui.colored_label(ui.visuals().error_fg_color, "状态: 校验失败");
+                            if plan.is_available() && enabled && ui.button("重新下载").clicked() {
+                                actions.push(OcrUiAction::Download(plan.id.clone()));
+                            }
+                        });
+                    }
+                }
+                if let Some(error) = &item.last_error {
+                    ui.colored_label(ui.visuals().error_fg_color, format!("上次错误: {error}"));
+                }
+                if pending_delete.as_deref() == Some(plan.id.as_str()) {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!("确认删除 {} 的已下载模型文件？", plan.name),
+                        );
+                        if ui.button("确认删除").clicked() {
+                            actions.push(OcrUiAction::ConfirmDelete(plan.id.clone()));
+                        }
+                        if ui.button("取消").clicked() {
+                            actions.push(OcrUiAction::CancelDelete);
+                        }
+                    });
+                }
+            });
+            ui.add_space(4.0);
+        }
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if self.settings_ocr_was_downloading && !any_downloading {
+            self.sync_config_from_disk(ctx);
+        }
+        self.settings_ocr_was_downloading = any_downloading;
+        if any_downloading {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        for action in actions {
+            self.settings_apply_ocr_action(action, &service, ctx);
+        }
+    }
+
+    fn draw_settings_keybindings(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("键位");
+        ui.label("点击“录制”后按下组合键即捕获；Esc 取消录制；冲突会立即提示并拒绝保存。");
+        if let Some(action) = self.settings_recording_action {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                format!(
+                    "正在录制 {}：请按下组合键（Esc 取消）",
+                    action.name()
+                ),
+            );
+        }
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        ui.add_space(6.0);
+        let mut record_action = None;
+        let mut reset_action = None;
+        let mut reset_all = false;
+        for action in Action::ALL {
+            ui.horizontal(|ui| {
+                ui.set_min_width(600.0);
+                ui.monospace(format!("{:<16}", action.name()));
+                let bindings = self.config.keybindings.bindings_for(action);
+                let value = if bindings.is_empty() {
+                    "(未绑定)".to_string()
+                } else {
+                    bindings
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                ui.label(format!(
+                    "{value} ({})",
+                    self.config.keybindings.source(action).label()
+                ));
+                let recording = self.settings_recording_action == Some(action);
+                if ui
+                    .button(if recording { "录制中..." } else { "录制" })
+                    .clicked()
+                {
+                    record_action = Some(action);
+                }
+                if ui.small_button("恢复默认").clicked() {
+                    reset_action = Some(action);
+                }
+            });
+        }
+        ui.add_space(6.0);
+        if ui.button("全部恢复默认").clicked() {
+            reset_all = true;
+        }
+        if let Some(action) = record_action {
+            self.settings_recording_action = Some(action);
+            self.settings_error = None;
+        }
+        if let Some(action) = reset_action {
+            self.settings_reset_binding(action, ctx);
+        }
+        if reset_all {
+            self.settings_reset_all_bindings(ctx);
+        }
+    }
+
+    fn draw_settings_aliases(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("命令别名");
+        ui.label("别名可指向内置命令，目标可带参数（如 meta copy）；修改即时保存到 config.toml。");
+        if let Some(error) = &self.settings_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        ui.add_space(6.0);
+        let mut save_row = None;
+        let mut delete_row = None;
+        let mut add_alias = false;
+        for (index, row) in self.settings_alias_rows.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut row.alias)
+                        .desired_width(110.0)
+                        .hint_text("别名"),
+                );
+                ui.label("=");
+                ui.add(
+                    egui::TextEdit::singleline(&mut row.target)
+                        .desired_width(260.0)
+                        .hint_text("目标命令"),
+                );
+                if ui.button("保存").clicked() {
+                    save_row = Some(index);
+                }
+                if ui.small_button("删除").clicked() {
+                    delete_row = Some(index);
+                }
+            });
+        }
+        if self.settings_alias_rows.is_empty() {
+            ui.label(egui::RichText::new("(暂无命令别名)").weak());
+        }
+        ui.add_space(6.0);
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings_alias_new_name)
+                    .desired_width(110.0)
+                    .hint_text("新别名"),
+            );
+            ui.label("=");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.settings_alias_new_target)
+                    .desired_width(260.0)
+                    .hint_text("目标命令，如 quit"),
+            );
+            if ui.button("添加").clicked() {
+                add_alias = true;
+            }
+        });
+        if let Some(index) = save_row {
+            self.settings_save_alias_row(index, ctx);
+        }
+        if let Some(index) = delete_row {
+            self.settings_delete_alias_row(index, ctx);
+        }
+        if add_alias {
+            self.settings_add_alias(ctx);
+        }
+    }
+
+    fn draw_settings_about(&mut self, ui: &mut egui::Ui) {
+        ui.heading("关于");
+        ui.label(format!("Peji {}", env!("CARGO_PKG_VERSION")));
+        ui.label("面向 Windows + Linux + macOS 的轻量 Rust 图片查看器。");
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("仓库:");
+            ui.hyperlink_to(
+                "https://github.com/AzulCat7720/Peji",
+                "https://github.com/AzulCat7720/Peji",
+            );
+        });
+        ui.add_space(10.0);
+        ui.label(egui::RichText::new("许可证清单").strong());
+        for (name, license) in [
+            ("Peji", "GPL-3.0-only"),
+            ("egui / eframe", "MIT OR Apache-2.0"),
+            ("resvg", "Apache-2.0 OR MIT"),
+            ("pdfium-render", "MIT OR Apache-2.0"),
+            ("PDFium (external dynamic library)", "BSD-3-Clause"),
+            ("image", "MIT OR Apache-2.0"),
+            ("rten", "MIT OR Apache-2.0"),
+            ("serde / toml / toml_edit", "MIT OR Apache-2.0"),
+            ("ureq / sha2 / flate2 / roxmltree", "MIT OR Apache-2.0"),
+            ("imagesize", "MIT"),
+            ("kamadak-exif", "BSD-2-Clause"),
+            ("PP-OCRv6 Tiny models & dictionary", "Apache-2.0 (PaddlePaddle / PaddleOCR)"),
+        ] {
+            ui.horizontal(|ui| {
+                ui.monospace(format!("{name:<42}"));
+                ui.label(license);
+            });
+        }
+    }
+
+    fn draw_settings(&mut self, ui: &egui::Ui) {
+        if !self.settings_open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let mut open = true;
+        let mut close_requested = false;
+        egui::Window::new("设置")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size([860.0, 560.0])
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(&ctx, |ui| {
+                ui.set_min_size(egui::vec2(840.0, 520.0));
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(130.0);
+                        for (section, label) in [
+                            (SettingsSection::General, "通用"),
+                            (SettingsSection::Ocr, "OCR"),
+                            (SettingsSection::Keybindings, "键位"),
+                            (SettingsSection::Aliases, "命令别名"),
+                            (SettingsSection::About, "关于"),
+                        ] {
+                            if ui
+                                .selectable_label(self.settings_section == section, label)
+                                .clicked()
+                                && self.settings_section != section
+                            {
+                                self.settings_section = section;
+                                self.settings_recording_action = None;
+                                self.settings_error = None;
+                            }
+                        }
+                        ui.add_space(16.0);
+                        if ui.button("关闭 (Esc)").clicked() {
+                            close_requested = true;
+                        }
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        ui.set_width(660.0);
+                        ui.set_min_height(520.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("peji_settings_scroll")
+                            .max_height(520.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| match self.settings_section {
+                                SettingsSection::General => {
+                                    self.draw_settings_general(ui, &ctx);
+                                }
+                                SettingsSection::Ocr => self.draw_settings_ocr(ui, &ctx),
+                                SettingsSection::Keybindings => {
+                                    self.draw_settings_keybindings(ui, &ctx);
+                                }
+                                SettingsSection::Aliases => self.draw_settings_aliases(ui, &ctx),
+                                SettingsSection::About => self.draw_settings_about(ui),
+                            });
+                    });
+                });
+            });
+        if !open || close_requested {
+            self.settings_open = false;
+            self.settings_recording_action = None;
+            self.settings_pending_delete_plan = None;
+            self.settings_error = None;
         }
     }
 
@@ -2474,6 +3363,7 @@ impl PejiApp {
         for action in triggered_actions {
             match action {
                 Action::CommandBar => {}
+                Action::Settings => self.open_settings(),
                 Action::ZoomIn => self.pending_commands.push(Command::Zoom {
                     factor: 1.25,
                     anchor,
@@ -3021,21 +3911,29 @@ impl eframe::App for PejiApp {
         self.poll_metadata_loader();
         self.poll_writeback_worker(&ctx);
 
-        self.handle_command_bar_input(ui);
+        if !self.settings_open {
+            self.handle_command_bar_input(ui);
+        }
         let config_commands = std::mem::take(&mut self.pending_config_commands);
         for command in config_commands {
             self.apply_config_command(command, &ctx);
         }
-        if self.command_bar.open {
-            self.draw_command_bar(ui);
-        }
-        if !self.command_bar.open {
-            self.handle_shortcuts(ui);
+        if self.settings_open {
+            self.command_bar.close();
+            self.process_settings_events(ui);
+        } else {
+            if self.command_bar.open {
+                self.draw_command_bar(ui);
+            }
+            if !self.command_bar.open {
+                self.handle_shortcuts(ui);
+            }
         }
 
         self.draw_central_panel(ui);
         self.draw_metadata_panel(ui);
         self.draw_help_panel(ui);
+        self.draw_settings(ui);
         self.draw_location_overlay(ui);
     }
 }

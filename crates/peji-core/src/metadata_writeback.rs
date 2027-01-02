@@ -358,6 +358,11 @@ impl WritebackManager {
         self.backup_enabled
     }
 
+    /// Update the backup switch at runtime (settings UI writeback).
+    pub fn set_backup_enabled(&mut self, enabled: bool) {
+        self.backup_enabled = enabled;
+    }
+
     pub fn pending(&self) -> Option<&PendingOperation> {
         self.pending.as_ref()
     }

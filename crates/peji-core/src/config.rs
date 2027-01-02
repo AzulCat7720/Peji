@@ -21,11 +21,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use core_types::Command;
+use serde::{Deserialize, Serialize};
 
 use crate::metadata_writeback::WritebackSettings;
 use crate::ocr::OcrSettings;
@@ -68,6 +70,7 @@ impl KeyCode {
         match self {
             Self::Char('+') => "Plus".to_string(),
             Self::Char('-') => "Minus".to_string(),
+            Self::Char(',') => "Comma".to_string(),
             Self::Char(c) => c.to_string(),
             Self::Enter => "Enter".to_string(),
             Self::Escape => "Escape".to_string(),
@@ -222,6 +225,11 @@ fn parse_key(token: &str) -> Result<KeyCode, String> {
         "plus" => Some(KeyCode::Char('+')),
         "minus" => Some(KeyCode::Char('-')),
         "slash" => Some(KeyCode::Char('/')),
+        "comma" => Some(KeyCode::Char(',')),
+        "period" | "dot" => Some(KeyCode::Char('.')),
+        "semicolon" => Some(KeyCode::Char(';')),
+        "quote" | "apostrophe" => Some(KeyCode::Char('\'')),
+        "equals" | "equal" => Some(KeyCode::Char('=')),
         "f1" => Some(KeyCode::F1),
         "f2" => Some(KeyCode::F2),
         "f3" => Some(KeyCode::F3),
@@ -269,11 +277,12 @@ pub enum Action {
     ActualSize,
     Rotate,
     ClearSelection,
+    Settings,
     Quit,
 }
 
 impl Action {
-    pub const ALL: [Action; 11] = [
+    pub const ALL: [Action; 12] = [
         Action::NextFile,
         Action::PrevFile,
         Action::CommandBar,
@@ -284,6 +293,7 @@ impl Action {
         Action::ActualSize,
         Action::Rotate,
         Action::ClearSelection,
+        Action::Settings,
         Action::Quit,
     ];
 
@@ -299,6 +309,7 @@ impl Action {
             Self::ActualSize => "actual_size",
             Self::Rotate => "rotate",
             Self::ClearSelection => "clear_selection",
+            Self::Settings => "settings",
             Self::Quit => "quit",
         }
     }
@@ -315,6 +326,7 @@ impl Action {
             "actual_size" => Some(Self::ActualSize),
             "rotate" | "rot" => Some(Self::Rotate),
             "clear_selection" => Some(Self::ClearSelection),
+            "settings" => Some(Self::Settings),
             "quit" => Some(Self::Quit),
             _ => None,
         }
@@ -333,7 +345,7 @@ impl Action {
             Self::Rotate => Some(Command::Rotate { degrees: 90.0 }),
             Self::ClearSelection => Some(Command::ClearSelection),
             Self::Quit => Some(Command::Quit),
-            Self::CommandBar | Self::ZoomIn | Self::ZoomOut => None,
+            Self::CommandBar | Self::ZoomIn | Self::ZoomOut | Self::Settings => None,
         }
     }
 }
@@ -360,6 +372,26 @@ impl BindingSource {
     }
 }
 
+pub const DEFAULT_HISTORY_LIMIT: usize = 500;
+pub const MIN_HISTORY_LIMIT: usize = 1;
+pub const MAX_HISTORY_LIMIT: usize = 5000;
+
+/// Settings under `[general]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GeneralSettings {
+    /// Maximum number of persisted command-bar history entries.
+    pub history_limit: usize,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            history_limit: DEFAULT_HISTORY_LIMIT,
+        }
+    }
+}
+
 /// Built-in keybindings. These exactly match the shortcuts Peji had before
 /// the configuration system existed (plus the standard Ctrl+Plus/Minus zoom
 /// pair reserved in the schema).
@@ -379,6 +411,7 @@ pub fn default_bindings() -> BTreeMap<Action, Vec<KeyBinding>> {
     map.insert(Action::ActualSize, vec![parse("1")]);
     map.insert(Action::Rotate, vec![parse("R")]);
     map.insert(Action::ClearSelection, vec![parse("Escape")]);
+    map.insert(Action::Settings, vec![parse("Ctrl+Comma")]);
     map.insert(Action::Quit, Vec::new());
     map
 }
@@ -568,7 +601,7 @@ impl AliasMap {
 
 const BASE_COMMANDS: &[&str] = &[
     "next", "prev", "fit", "rot", "quit", "zoom", "page", "copy", "meta", "ocr", "config",
-    "reload", "help", "open", "goto",
+    "reload", "help", "open", "goto", "settings",
 ];
 
 fn is_known_base_command(name: &str) -> bool {
@@ -580,6 +613,7 @@ fn is_known_base_command(name: &str) -> bool {
 /// Effective configuration after merging defaults with the user file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedConfig {
+    pub general: GeneralSettings,
     pub keybindings: ResolvedKeybindings,
     pub aliases: AliasMap,
     pub ocr: OcrSettings,
@@ -590,6 +624,7 @@ pub struct LoadedConfig {
 impl Default for LoadedConfig {
     fn default() -> Self {
         Self {
+            general: GeneralSettings::default(),
             keybindings: ResolvedKeybindings::defaults(),
             aliases: AliasMap::default(),
             ocr: OcrSettings::default(),
@@ -618,7 +653,18 @@ impl LoadedConfig {
         if let Some(path) = path {
             out.push_str(&format!(" ({})", path.display()));
         }
-        out.push_str("\n[keybindings]\n");
+        out.push_str("\n[general]\n");
+        let default_general = GeneralSettings::default();
+        out.push_str(&format!(
+            "history_limit = {} ({})\n",
+            self.general.history_limit,
+            if self.general.history_limit == default_general.history_limit {
+                "default"
+            } else {
+                "user"
+            }
+        ));
+        out.push_str("[keybindings]\n");
         for action in Action::ALL {
             let bindings = self.keybindings.bindings_for(action);
             let value = if bindings.is_empty() {
@@ -722,6 +768,34 @@ pub fn load_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
         path: path.to_path_buf(),
         message: "top-level config must be a table".to_string(),
     })?;
+
+    // [general]
+    let general = match table.get("general") {
+        Some(value) => {
+            let settings: GeneralSettings = value
+                .clone()
+                .try_into::<GeneralSettings>()
+                .map_err(|error| ConfigError::Invalid {
+                    path: path.to_path_buf(),
+                    line: find_section_line(&source, "general"),
+                    item: "[general]".to_string(),
+                    message: error.to_string(),
+                })?;
+            if !(MIN_HISTORY_LIMIT..=MAX_HISTORY_LIMIT).contains(&settings.history_limit) {
+                return Err(ConfigError::Invalid {
+                    path: path.to_path_buf(),
+                    line: find_entry_line(&source, "general", "history_limit"),
+                    item: "general.history_limit".to_string(),
+                    message: format!(
+                        "history_limit must be between {MIN_HISTORY_LIMIT} and {MAX_HISTORY_LIMIT}, got {}",
+                        settings.history_limit
+                    ),
+                });
+            }
+            settings
+        }
+        None => GeneralSettings::default(),
+    };
 
     // [keybindings]
     let mut user_bindings: BTreeMap<Action, (Vec<KeyBinding>, Option<usize>)> = BTreeMap::new();
@@ -852,6 +926,7 @@ pub fn load_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
 
     let (keybindings, warnings) = resolve_keybindings(user_bindings);
     Ok(LoadedConfig {
+        general,
         keybindings,
         aliases,
         ocr,
@@ -1146,6 +1221,10 @@ pub fn render_default_config_toml() -> String {
 # Only items present in this file override the built-in defaults.
 # After editing, run /reload inside Peji to apply the changes.
 
+[general]
+# Maximum number of persisted command-bar history entries.
+history_limit = 500
+
 [keybindings]
 # Action names map to a key binding string or an array of binding strings.
 # Supported keys: single characters (a, 0, /), named keys (Right, Left, Up,
@@ -1154,6 +1233,7 @@ pub fn render_default_config_toml() -> String {
 next_file = {next_file}
 prev_file = {prev_file}
 command_bar = {command_bar}
+settings = {settings}
 copy = {copy}
 zoom_in = {zoom_in}
 zoom_out = {zoom_out}
@@ -1178,6 +1258,7 @@ backup = true
         next_file = fmt_action(Action::NextFile),
         prev_file = fmt_action(Action::PrevFile),
         command_bar = fmt_action(Action::CommandBar),
+        settings = fmt_action(Action::Settings),
         copy = fmt_action(Action::Copy),
         zoom_in = fmt_action(Action::ZoomIn),
         zoom_out = fmt_action(Action::ZoomOut),
@@ -1299,6 +1380,475 @@ fn find_entry_line(source: &str, section: &str, key: &str) -> Option<usize> {
         }
     }
     None
+}
+
+static NEXT_CONFIG_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+fn write_atomic_config_bytes(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|error| ConfigError::Io {
+            path: parent.to_path_buf(),
+            message: error.to_string(),
+        })?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    let id = NEXT_CONFIG_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let temp_path =
+        path.with_file_name(format!(".{file_name}.tmp-{}-{id}", std::process::id()));
+    {
+        let mut file = File::create(&temp_path).map_err(|error| ConfigError::Io {
+            path: temp_path.clone(),
+            message: error.to_string(),
+        })?;
+        file.write_all(bytes).map_err(|error| ConfigError::Io {
+            path: temp_path.clone(),
+            message: error.to_string(),
+        })?;
+        file.sync_all().map_err(|error| ConfigError::Io {
+            path: temp_path.clone(),
+            message: error.to_string(),
+        })?;
+    }
+    if let Err(error) = fs::rename(&temp_path, path) {
+        if path.exists() {
+            if let Err(remove_error) = fs::remove_file(path) {
+                let _ = fs::remove_file(&temp_path);
+                return Err(ConfigError::Io {
+                    path: path.to_path_buf(),
+                    message: format!(
+                        "replace failed ({error}); also failed to remove old file: {remove_error}"
+                    ),
+                });
+            }
+            fs::rename(&temp_path, path).map_err(|rename_error| ConfigError::Io {
+                path: path.to_path_buf(),
+                message: rename_error.to_string(),
+            })?;
+        } else {
+            let _ = fs::remove_file(&temp_path);
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn edit_config_document<F>(path: &Path, edit: F) -> Result<String, ConfigError>
+where
+    F: FnOnce(&mut toml_edit::DocumentMut, &Path) -> Result<(), ConfigError>,
+{
+    let mut doc = match fs::read_to_string(path) {
+        Ok(text) if !text.trim().is_empty() => {
+            let normalized = normalize_command_aliases(&text);
+            normalized
+                .parse::<toml_edit::DocumentMut>()
+                .map_err(|error| ConfigError::Syntax {
+                    path: path.to_path_buf(),
+                    message: error.to_string(),
+                })?
+        }
+        Ok(_) => toml_edit::DocumentMut::new(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            toml_edit::DocumentMut::new()
+        }
+        Err(error) => {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                message: error.to_string(),
+            });
+        }
+    };
+    edit(&mut doc, path)?;
+    let rendered = doc.to_string();
+    write_atomic_config_bytes(path, rendered.as_bytes())?;
+    Ok(rendered)
+}
+
+fn ensure_table<'a>(
+    root: &'a mut toml_edit::Table,
+    name: &str,
+    path: &Path,
+) -> Result<&'a mut toml_edit::Table, ConfigError> {
+    if !root.contains_key(name) {
+        root.insert(name, toml_edit::Item::Table(toml_edit::Table::new()));
+    }
+    root.get_mut(name)
+        .and_then(toml_edit::Item::as_table_mut)
+        .ok_or_else(|| ConfigError::Invalid {
+            path: path.to_path_buf(),
+            line: None,
+            item: format!("[{name}]"),
+            message: "expected a table".to_string(),
+        })
+}
+
+fn set_table_value(table: &mut toml_edit::Table, key: &str, value: toml_edit::Value) {
+    if let Some((_, existing)) = table.get_key_value_mut(key) {
+        let decor = existing
+            .as_value()
+            .map(|existing| existing.decor().clone());
+        let mut item = toml_edit::Item::Value(value);
+        if let Some(decor) = decor
+            && let Some(updated) = item.as_value_mut()
+        {
+            *updated.decor_mut() = decor;
+        }
+        *existing = item;
+    } else {
+        table.insert(key, toml_edit::Item::Value(value));
+    }
+}
+
+/// Write the `[ocr]` section in-place, preserving comments, unknown keys and
+/// unrelated sections. Used by `OcrSettings::save_to` and the settings UI.
+pub(crate) fn write_ocr_settings_preserving(
+    path: &Path,
+    settings: &OcrSettings,
+) -> Result<(), ConfigError> {
+    edit_config_document(path, |doc, path| {
+        let ocr = ensure_table(doc.as_table_mut(), "ocr", path)?;
+        set_table_value(
+            ocr,
+            "enabled",
+            toml_edit::Value::from(settings.enabled),
+        );
+        if let Some(plan) = &settings.current_plan {
+            set_table_value(ocr, "current_plan", toml_edit::Value::from(plan.as_str()));
+        } else {
+            ocr.remove("current_plan");
+        }
+        let mut plans = toml_edit::Array::new();
+        for plan in &settings.installed_plans {
+            plans.push(plan.as_str());
+        }
+        set_table_value(
+            ocr,
+            "installed_plans",
+            toml_edit::Value::Array(plans),
+        );
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Update `[metadata].backup` in-place and return the newly effective config.
+pub fn set_metadata_backup(path: &Path, backup: bool) -> Result<LoadedConfig, ConfigError> {
+    edit_config_document(path, |doc, path| {
+        let metadata = ensure_table(doc.as_table_mut(), "metadata", path)?;
+        set_table_value(metadata, "backup", toml_edit::Value::from(backup));
+        Ok(())
+    })?;
+    load_config(path)
+}
+
+/// Update `[general].history_limit` in-place and return the effective config.
+pub fn set_history_limit(path: &Path, limit: usize) -> Result<LoadedConfig, ConfigError> {
+    if !(MIN_HISTORY_LIMIT..=MAX_HISTORY_LIMIT).contains(&limit) {
+        return Err(ConfigError::Invalid {
+            path: path.to_path_buf(),
+            line: None,
+            item: "general.history_limit".to_string(),
+            message: format!(
+                "history_limit must be between {MIN_HISTORY_LIMIT} and {MAX_HISTORY_LIMIT}, got {limit}"
+            ),
+        });
+    }
+    edit_config_document(path, |doc, path| {
+        let general = ensure_table(doc.as_table_mut(), "general", path)?;
+        set_table_value(
+            general,
+            "history_limit",
+            toml_edit::Value::from(limit as i64),
+        );
+        Ok(())
+    })?;
+    load_config(path)
+}
+
+/// Validate whether `binding` can be recorded for `action` without colliding
+/// with another action or a reserved key. Returns a user-facing reason.
+pub fn keybinding_conflict(
+    config: &LoadedConfig,
+    action: Action,
+    binding: KeyBinding,
+) -> Option<String> {
+    let defaults = default_bindings();
+    if is_reserved(&binding)
+        && !defaults
+            .get(&action)
+            .is_some_and(|default| default.contains(&binding))
+    {
+        return Some(format!(
+            "key '{binding}' is reserved for the command bar/selection"
+        ));
+    }
+    for other in Action::ALL {
+        if other != action && config.keybindings.bindings_for(other).contains(&binding) {
+            return Some(format!(
+                "key '{binding}' is already bound to {}",
+                other.name()
+            ));
+        }
+    }
+    None
+}
+
+/// Record one keybinding for `action`, rejecting conflicts before touching the
+/// file. Writes only the corresponding `[keybindings]` entry preserving all
+/// comments and unknown sections, then returns the reloaded effective config.
+pub fn set_keybinding(
+    path: &Path,
+    config: &LoadedConfig,
+    action: Action,
+    binding: KeyBinding,
+) -> Result<LoadedConfig, ConfigError> {
+    if let Some(conflict) = keybinding_conflict(config, action, binding) {
+        return Err(ConfigError::Invalid {
+            path: path.to_path_buf(),
+            line: find_entry_line(&fs::read_to_string(path).unwrap_or_default(), "keybindings", action.name()),
+            item: format!("keybindings.{}", action.name()),
+            message: conflict,
+        });
+    }
+    edit_config_document(path, |doc, path| {
+        let keybindings = ensure_table(doc.as_table_mut(), "keybindings", path)?;
+        set_table_value(
+            keybindings,
+            action.name(),
+            toml_edit::Value::from(binding.to_string().as_str()),
+        );
+        Ok(())
+    })?;
+    load_config(path)
+}
+
+/// Remove an action override so the built-in default applies again.
+pub fn reset_keybinding(path: &Path, action: Action) -> Result<LoadedConfig, ConfigError> {
+    edit_config_document(path, |doc, _path| {
+        if let Some(item) = doc.as_table_mut().get_mut("keybindings")
+            && let Some(keybindings) = item.as_table_mut()
+        {
+            keybindings.remove(action.name());
+        }
+        Ok(())
+    })?;
+    load_config(path)
+}
+
+/// Remove all `[keybindings]` action overrides, restoring built-in defaults.
+pub fn reset_all_keybindings(path: &Path) -> Result<LoadedConfig, ConfigError> {
+    edit_config_document(path, |doc, _path| {
+        if let Some(item) = doc.as_table_mut().get_mut("keybindings")
+            && let Some(keybindings) = item.as_table_mut()
+        {
+            let keys: Vec<String> = keybindings
+                .iter()
+                .map(|(key, _)| key.to_string())
+                .filter(|key| Action::parse(key).is_some())
+                .collect();
+            for key in keys {
+                keybindings.remove(&key);
+            }
+        }
+        Ok(())
+    })?;
+    load_config(path)
+}
+
+fn validate_alias_map(aliases: &BTreeMap<String, String>) -> Result<(), String> {
+    for (alias, target) in aliases {
+        if alias.is_empty() || alias.chars().any(char::is_whitespace) || alias.contains('/') {
+            return Err(format!("invalid alias name '{alias}'"));
+        }
+        if is_known_base_command(alias) {
+            return Err(format!(
+                "alias '{alias}' conflicts with a built-in command name"
+            ));
+        }
+        if target.trim().is_empty() {
+            return Err(format!("alias '{alias}' target must not be empty"));
+        }
+        let target_name = target
+            .trim()
+            .strip_prefix('/')
+            .unwrap_or(target.trim())
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if target_name.is_empty() {
+            return Err(format!("alias '{alias}' target must start with a command name"));
+        }
+        let target_lower = target_name.to_ascii_lowercase();
+        if !is_known_base_command(&target_lower) && !aliases.contains_key(&target_lower) {
+            return Err(format!("unknown alias target command '{target_name}'"));
+        }
+        let mut visited = BTreeSet::new();
+        let mut cursor = target_lower;
+        loop {
+            if !visited.insert(cursor.clone()) {
+                return Err(format!("alias cycle involving '{cursor}'"));
+            }
+            if is_known_base_command(&cursor) {
+                break;
+            }
+            let Some(next) = aliases.get(&cursor) else {
+                break;
+            };
+            cursor = next
+                .trim()
+                .strip_prefix('/')
+                .unwrap_or(next.trim())
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+        }
+    }
+    Ok(())
+}
+
+fn remove_alias_from_table(table: &mut toml_edit::Table, alias: &str) -> bool {
+    let normalized = alias.trim().to_ascii_lowercase();
+    let keys: Vec<String> = table.iter().map(|(key, _)| key.to_string()).collect();
+    for key in keys {
+        if key == "alias"
+            && table
+                .get("alias")
+                .is_some_and(toml_edit::Item::is_table)
+        {
+            continue;
+        }
+        let candidate = key
+            .trim()
+            .strip_prefix("alias ")
+            .map(str::trim)
+            .unwrap_or(key.trim())
+            .to_ascii_lowercase();
+        if candidate == normalized {
+            table.remove(&key);
+            return true;
+        }
+    }
+    if let Some(item) = table.get_mut("alias")
+        && let Some(nested) = item.as_table_mut()
+    {
+        let keys: Vec<String> = nested.iter().map(|(key, _)| key.to_string()).collect();
+        for key in keys {
+            if key.to_ascii_lowercase() == normalized {
+                nested.remove(&key);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn upsert_alias_in_table(table: &mut toml_edit::Table, alias: &str, target: &str) {
+    let normalized = alias.trim().to_ascii_lowercase();
+    let keys: Vec<String> = table.iter().map(|(key, _)| key.to_string()).collect();
+    for key in keys {
+        if key == "alias"
+            && table
+                .get("alias")
+                .is_some_and(toml_edit::Item::is_table)
+        {
+            continue;
+        }
+        let candidate = key
+            .trim()
+            .strip_prefix("alias ")
+            .map(str::trim)
+            .unwrap_or(key.trim())
+            .to_ascii_lowercase();
+        if candidate == normalized {
+            set_table_value(table, &key, toml_edit::Value::from(target));
+            return;
+        }
+    }
+    if let Some(item) = table.get_mut("alias")
+        && let Some(nested) = item.as_table_mut()
+    {
+        let keys: Vec<String> = nested.iter().map(|(key, _)| key.to_string()).collect();
+        if let Some(key) = keys
+            .into_iter()
+            .find(|key| key.to_ascii_lowercase() == normalized)
+        {
+            set_table_value(nested, &key, toml_edit::Value::from(target));
+            return;
+        }
+    }
+    set_table_value(table, &normalized, toml_edit::Value::from(target));
+}
+
+/// Add, edit or rename a command alias. `original` is the previous alias name
+/// when editing/renaming; `None` adds a new alias (rejecting duplicates).
+/// Validates targets and cycles before writing.
+pub fn save_alias(
+    path: &Path,
+    original: Option<&str>,
+    alias: &str,
+    target: &str,
+) -> Result<LoadedConfig, ConfigError> {
+    let current = load_config(path)?;
+    let new_name = alias.trim().to_ascii_lowercase();
+    let new_target = target.trim().to_string();
+    if original.is_none() && current.aliases.get(&new_name).is_some() {
+        return Err(ConfigError::Invalid {
+            path: path.to_path_buf(),
+            line: None,
+            item: format!("commands.{alias}"),
+            message: format!("alias '{new_name}' already exists"),
+        });
+    }
+    let mut candidate: BTreeMap<String, String> = current
+        .aliases
+        .entries()
+        .map(|(name, target)| (name.to_string(), target.to_string()))
+        .collect();
+    if let Some(original) = original {
+        candidate.remove(&original.trim().to_ascii_lowercase());
+    }
+    candidate.insert(new_name.clone(), new_target.clone());
+    validate_alias_map(&candidate).map_err(|message| ConfigError::Invalid {
+        path: path.to_path_buf(),
+        line: find_entry_line(
+            &fs::read_to_string(path).unwrap_or_default(),
+            "commands",
+            alias,
+        ),
+        item: format!("commands.{alias}"),
+        message,
+    })?;
+
+    edit_config_document(path, |doc, path| {
+        let commands = ensure_table(doc.as_table_mut(), "commands", path)?;
+        if let Some(original) = original
+            && !original.trim().eq_ignore_ascii_case(&new_name)
+        {
+            remove_alias_from_table(commands, original);
+        }
+        upsert_alias_in_table(commands, &new_name, &new_target);
+        Ok(())
+    })?;
+    load_config(path)
+}
+
+/// Remove a command alias from `[commands]` and return the effective config.
+pub fn remove_alias(path: &Path, alias: &str) -> Result<LoadedConfig, ConfigError> {
+    edit_config_document(path, |doc, _path| {
+        if let Some(item) = doc.as_table_mut().get_mut("commands")
+            && let Some(commands) = item.as_table_mut()
+        {
+            remove_alias_from_table(commands, alias);
+        }
+        Ok(())
+    })?;
+    load_config(path)
 }
 
 /// Parse a command-bar line after expanding aliases from `[commands]`.
@@ -1790,4 +2340,173 @@ backup = false
         assert!(show.contains("enabled = true (user)"), "show:\n{show}");
         assert!(show.contains("backup = false (user)"), "show:\n{show}");
     }
+    #[test]
+    fn writeback_preserves_comments_and_unknown_sections() {
+        let dir = TempDir::new("preserve-write");
+        let path = dir.file(
+            "# top comment\n[metadata]\n# backup note\nbackup = true # inline note\nmystery = \"keep me\"\n\n[custom]\nfoo = 42\n# bottom comment\n",
+        );
+        let updated = set_metadata_backup(&path, false).expect("update metadata backup");
+        assert!(!updated.metadata.backup);
+        let text = std::fs::read_to_string(&path).expect("read config");
+        for needle in [
+            "# top comment",
+            "# backup note",
+            "# inline note",
+            "mystery = \"keep me\"",
+            "[custom]",
+            "foo = 42",
+            "# bottom comment",
+            "backup = false",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+
+        let updated = set_history_limit(&path, 12).expect("update history limit");
+        assert_eq!(updated.general.history_limit, 12);
+        let text = std::fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("history_limit = 12"), "text:\n{text}");
+        assert!(text.contains("# top comment") && text.contains("[custom]"));
+        assert!(updated.show_text(Some(&path)).contains("history_limit = 12 (user)"));
+    }
+
+    #[test]
+    fn keybinding_recording_rejects_conflict_without_writing() {
+        let dir = TempDir::new("record-conflict");
+        let path = dir.file(
+            "# keep comment\n[keybindings]\n# key note\nnext_file = \"n\"\n\n[metadata]\nbackup = true\n",
+        );
+        let config = load_config(&path).expect("load config");
+        let before = std::fs::read_to_string(&path).expect("read before");
+
+        let error = set_keybinding(
+            &path,
+            &config,
+            Action::Rotate,
+            KeyBinding::parse("Left").expect("parse Left"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("prev_file"), "error: {error}");
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("read after"),
+            before,
+            "conflicting binding must not write the config file"
+        );
+
+        let error = set_keybinding(
+            &path,
+            &config,
+            Action::Rotate,
+            KeyBinding::parse("Enter").expect("parse Enter"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("reserved"), "error: {error}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read after"), before);
+
+        let updated = set_keybinding(
+            &path,
+            &config,
+            Action::Rotate,
+            KeyBinding::parse("Q").expect("parse Q"),
+        )
+        .expect("record valid binding");
+        assert_eq!(
+            updated
+                .keybindings
+                .action_for(&KeyBinding::parse("Q").unwrap()),
+            Some(Action::Rotate)
+        );
+        assert_eq!(
+            updated
+                .keybindings
+                .action_for(&KeyBinding::parse("R").unwrap()),
+            None
+        );
+        let text = std::fs::read_to_string(&path).expect("read updated");
+        assert!(text.contains("# keep comment") && text.contains("# key note"));
+        assert!(text.contains("rotate = \"Q\""));
+        assert!(updated.show_text(Some(&path)).contains("rotate = Q (user)"));
+
+        let reset = reset_keybinding(&path, Action::Rotate).expect("reset rotate");
+        assert_eq!(
+            reset
+                .keybindings
+                .action_for(&KeyBinding::parse("R").unwrap()),
+            Some(Action::Rotate)
+        );
+        let text = std::fs::read_to_string(&path).expect("read reset");
+        assert!(text.contains("# keep comment") && text.contains("# key note"));
+        assert!(reset.show_text(Some(&path)).contains("rotate = R (default)"));
+    }
+
+    #[test]
+    fn aliases_can_be_added_edited_and_removed_preserving_comments() {
+        let dir = TempDir::new("alias-edit");
+        let path = dir.file(
+            "# comment\n[commands]\n# alias note\nq = \"quit\"\n\n[custom]\nbar = 1\n",
+        );
+        let updated = save_alias(&path, None, "m", "meta").expect("add alias");
+        assert_eq!(updated.aliases.get("m"), Some("meta"));
+        let text = std::fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("# alias note") && text.contains("[custom]") && text.contains("bar = 1"));
+        assert!(save_alias(&path, None, "m", "fit").is_err());
+
+        let renamed = save_alias(&path, Some("m"), "mm", "meta copy").expect("edit alias");
+        assert_eq!(renamed.aliases.get("m"), None);
+        assert_eq!(renamed.aliases.get("mm"), Some("meta copy"));
+
+        let error = save_alias(&path, None, "bad", "doesnotexist")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("unknown alias target"), "error: {error}");
+
+        let removed = remove_alias(&path, "mm").expect("remove alias");
+        assert_eq!(removed.aliases.get("mm"), None);
+        let text = std::fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("# comment") && text.contains("# alias note"));
+        assert!(text.contains("[custom]") && text.contains("bar = 1"));
+    }
+
+    #[test]
+    fn settings_updates_match_config_show_and_defaults_include_settings_shortcut() {
+        let dir = TempDir::new("settings-show");
+        let path = dir.file("# keep\n");
+        set_metadata_backup(&path, false).expect("set backup");
+        let config = set_history_limit(&path, 77).expect("set history");
+        let config = set_keybinding(
+            &path,
+            &config,
+            Action::Rotate,
+            KeyBinding::parse("Q").expect("parse Q"),
+        )
+        .expect("set keybinding");
+        let show = config.show_text(Some(&path));
+        assert!(show.contains("backup = false (user)"), "show:\n{show}");
+        assert!(show.contains("history_limit = 77 (user)"), "show:\n{show}");
+        assert!(show.contains("rotate = Q (user)"), "show:\n{show}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("# keep"));
+
+        let defaults = LoadedConfig::default();
+        let settings_binding = KeyBinding::parse("Ctrl+Comma").unwrap();
+        assert_eq!(
+            defaults.keybindings.action_for(&settings_binding),
+            Some(Action::Settings)
+        );
+        let rendered = render_default_config_toml();
+        assert!(rendered.contains("[general]"));
+        assert!(rendered.contains("history_limit = 500"));
+        assert!(rendered.contains("settings = \"Ctrl+Comma\""));
+        let init_dir = TempDir::new("init-settings");
+        let init_path = init_dir.path.join("config.toml");
+        write_default_config(&init_path).expect("init config");
+        let loaded = load_config(&init_path).expect("load generated config");
+        assert_eq!(
+            loaded.keybindings.action_for(&settings_binding),
+            Some(Action::Settings)
+        );
+        assert_eq!(loaded.general.history_limit, 500);
+    }
+
 }

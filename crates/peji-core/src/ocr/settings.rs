@@ -13,7 +13,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::{OcrError, storage::write_atomic};
+use super::OcrError;
 
 /// OCR-related settings persisted alongside future app configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,27 +60,12 @@ impl OcrSettings {
 
     /// Persist OCR settings atomically (temp file + fsync + rename).
     ///
-    /// The shared `config.toml` may also contain `[keybindings]`, `[commands]`
-    /// and `[metadata]`; those sections are preserved verbatim so toggling OCR
-    /// never wipes user configuration.
+    /// Only the `[ocr]` keys are updated in-place; comments, unknown sections
+    /// and user formatting in the shared `config.toml` are preserved.
     pub fn save_to(&self, path: &Path) -> Result<(), OcrError> {
-        let mut table = match std::fs::read_to_string(path) {
-            Ok(text) if !text.trim().is_empty() => {
-                let normalized = crate::config::normalize_command_aliases(&text);
-                toml::from_str::<toml::Table>(&normalized).map_err(|error| {
-                    OcrError::Config(format!("failed to parse '{}': {error}", path.display()))
-                })?
-            }
-            _ => toml::Table::new(),
-        };
-        let ocr = toml::Value::try_from(self.clone())
-            .map_err(|error| OcrError::Config(format!("failed to serialize settings: {error}")))?;
-        table.insert("ocr".to_string(), ocr);
-        let text = toml::to_string_pretty(&table)
-            .map_err(|error| OcrError::Config(format!("failed to serialize settings: {error}")))?;
-        write_atomic(path, text.as_bytes())
-    }
-}
+        crate::config::write_ocr_settings_preserving(path, self)
+            .map_err(|error| OcrError::Config(error.to_string()))
+    }}
 
 #[cfg(test)]
 mod tests {
@@ -150,7 +135,7 @@ mod tests {
         let path = dir.path.join("config.toml");
         std::fs::write(
             &path,
-            "[keybindings]\nnext_file = \"n\"\n\n[metadata]\nbackup = false\n",
+            "# keep comment\n[keybindings]\nnext_file = \"n\"\n\n[metadata]\nbackup = false\n",
         )
         .expect("write initial config");
         let settings = OcrSettings {
@@ -160,6 +145,7 @@ mod tests {
         };
         settings.save_to(&path).expect("save settings");
         let text = std::fs::read_to_string(&path).expect("read config");
+        assert!(text.contains("# keep comment"), "text: {text}");
         assert!(text.contains("[keybindings]"), "text: {text}");
         assert!(text.contains("next_file = \"n\""), "text: {text}");
         assert!(text.contains("[metadata]"), "text: {text}");

@@ -10,6 +10,9 @@ core-types = { path = "../core-types" }
 # `toml` + `serde` are small, pure-Rust crates with no async/runtime stack.
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+# Format-preserving TOML edits for the settings UI (comments and unknown
+# sections must survive writeback). Already a transitive dependency of `toml`.
+toml_edit = "0.22"
 # Lightweight blocking HTTP client; `tls` pulls rustls + webpki-roots so HTTPS
 # works on Windows/Linux/macOS without OpenSSL or an async runtime.
 ureq = { version = "2.12", default-features = false, features = ["tls"] }

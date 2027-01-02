@@ -183,7 +183,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> Result<(), OcrError> {
     Ok(())
 }
 
-pub(crate) fn format_size(bytes: u64) -> String {
+pub fn format_size(bytes: u64) -> String {
     const KB: f64 = 1_000.0;
     const MB: f64 = 1_000_000.0;
     const GB: f64 = 1_000_000_000.0;

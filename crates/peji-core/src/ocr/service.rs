@@ -1,7 +1,8 @@
 //! Stateful OCR scheme manager: settings persistence, directory probing,
 //! background downloads, status listing and `/ocr` command execution.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -11,7 +12,9 @@ use crate::command::OcrCommand;
 use super::{
     DEFAULT_OCR_CONFIDENCE_THRESHOLD, OcrBackend, OcrDownloadProgress, OcrError, OcrImageRegion,
     OcrPlan, OcrPlanStatus, OcrRegistry, OcrSettings, PpOcrBackend, determine_plan_status,
-    download::download_and_install_plan, storage::format_size,
+    download::download_and_install_plan_cancellable,
+    plan_directory,
+    storage::format_size,
 };
 
 /// Filesystem locations used by OCR. Constructed in the platform module so
@@ -64,6 +67,7 @@ struct OcrState {
     settings: OcrSettings,
     pending_current: Option<String>,
     active_downloads: HashMap<String, OcrDownloadProgress>,
+    cancel_requests: HashSet<String>,
     last_errors: HashMap<String, String>,
     config_error: Option<String>,
 }
@@ -109,6 +113,7 @@ impl OcrService {
                     settings,
                     pending_current: None,
                     active_downloads: HashMap::new(),
+                    cancel_requests: HashSet::new(),
                     last_errors: HashMap::new(),
                     config_error,
                 }),
@@ -180,19 +185,28 @@ impl OcrService {
     /// List all schemes and their statuses. Requires OCR to be enabled so the
     /// disabled state performs zero directory probing.
     pub fn list_statuses(&self) -> Result<Vec<OcrPlanListing>, OcrError> {
-        let (enabled, active, errors, settings) = {
+        if !self.enabled() {
+            return Err(OcrError::Disabled);
+        }
+        Ok(self.build_listings())
+    }
+
+    /// List all schemes and statuses for the graphical settings page. Unlike
+    /// `/ocr list`, this explicitly probes the models directory even while OCR
+    /// is switched off so users can see installed/downloading state.
+    pub fn list_statuses_for_settings(&self) -> Vec<OcrPlanListing> {
+        self.build_listings()
+    }
+
+    fn build_listings(&self) -> Vec<OcrPlanListing> {
+        let (active, errors, settings) = {
             let state = self.lock_state();
             (
-                state.settings.enabled,
                 state.active_downloads.clone(),
                 state.last_errors.clone(),
                 state.settings.clone(),
             )
         };
-        if !enabled {
-            return Err(OcrError::Disabled);
-        }
-
         let mut listings = Vec::with_capacity(self.inner.registry.plans().len());
         for plan in self.inner.registry.plans() {
             self.note_probe();
@@ -212,7 +226,7 @@ impl OcrService {
                 current: settings.current_plan.as_deref() == Some(plan.id.as_str()),
             });
         }
-        Ok(listings)
+        listings
     }
 
     /// Status of one scheme by id or display name.
@@ -303,11 +317,113 @@ impl OcrService {
         state.last_errors.remove(&plan.id);
         drop(state);
 
-        self.spawn_download(plan.clone());
+        self.spawn_download(plan.clone(), true);
         Ok(OcrUseOutcome::DownloadStarted {
             plan_id: plan.id,
             plan_name: plan.name,
         })
+    }
+
+    /// Start downloading a scheme without selecting it as current on success.
+    pub fn download_plan(&self, query: &str) -> Result<OcrUseOutcome, OcrError> {
+        if !self.enabled() {
+            return Err(OcrError::Disabled);
+        }
+        let plan = self
+            .inner
+            .registry
+            .find(query)
+            .cloned()
+            .ok_or_else(|| OcrError::UnknownPlan(query.to_string()))?;
+        if let Some(reason) = &plan.unavailable_reason {
+            return Err(OcrError::PlanUnavailable {
+                plan: plan.id.clone(),
+                reason: reason.clone(),
+            });
+        }
+        let mut state = self.lock_state();
+        if state.active_downloads.contains_key(&plan.id) {
+            return Ok(OcrUseOutcome::AlreadyDownloading {
+                plan_id: plan.id,
+                plan_name: plan.name,
+            });
+        }
+        let total_bytes = plan.total_size_bytes();
+        state.active_downloads.insert(
+            plan.id.clone(),
+            OcrDownloadProgress {
+                downloaded_bytes: 0,
+                total_bytes,
+            },
+        );
+        state.cancel_requests.remove(&plan.id);
+        state.last_errors.remove(&plan.id);
+        drop(state);
+        self.spawn_download(plan.clone(), false);
+        Ok(OcrUseOutcome::DownloadStarted {
+            plan_id: plan.id,
+            plan_name: plan.name,
+        })
+    }
+
+    /// Request cancellation of an in-flight background download.
+    pub fn cancel_download(&self, query: &str) -> Result<String, OcrError> {
+        let plan = self
+            .inner
+            .registry
+            .find(query)
+            .cloned()
+            .ok_or_else(|| OcrError::UnknownPlan(query.to_string()))?;
+        let mut state = self.lock_state();
+        if !state.active_downloads.contains_key(&plan.id) {
+            return Err(OcrError::InvalidInput(format!(
+                "OCR scheme '{}' is not downloading",
+                plan.id
+            )));
+        }
+        state.cancel_requests.insert(plan.id.clone());
+        if state.pending_current.as_deref() == Some(plan.id.as_str()) {
+            state.pending_current = None;
+        }
+        Ok(format!(
+            "Cancellation requested for OCR scheme '{}' ({})",
+            plan.name, plan.id
+        ))
+    }
+
+    /// Delete downloaded model files for a scheme and clear its installed /
+    /// current selection. Refuses while a download is active.
+    pub fn remove_plan(&self, query: &str) -> Result<String, OcrError> {
+        let plan = self
+            .inner
+            .registry
+            .find(query)
+            .cloned()
+            .ok_or_else(|| OcrError::UnknownPlan(query.to_string()))?;
+        let mut state = self.lock_state();
+        if state.active_downloads.contains_key(&plan.id) {
+            return Err(OcrError::AlreadyDownloading(plan.id.clone()));
+        }
+        let dir = plan_directory(&self.inner.paths.models_root, &plan);
+        if dir.exists() {
+            fs::remove_dir_all(&dir).map_err(|error| OcrError::Io {
+                path: dir.clone(),
+                message: error.to_string(),
+            })?;
+        }
+        state.settings.installed_plans.retain(|id| id != &plan.id);
+        if state.settings.current_plan.as_deref() == Some(plan.id.as_str()) {
+            state.settings.current_plan = None;
+        }
+        state.cancel_requests.remove(&plan.id);
+        state.last_errors.remove(&plan.id);
+        match state.settings.save_to(&self.inner.paths.config_file) {
+            Ok(()) => state.config_error = None,
+            Err(error) => state.config_error = Some(error.to_string()),
+        }
+        drop(state);
+        self.lock_backends().remove(&plan.id);
+        Ok(format!("Removed OCR scheme '{}' ({})", plan.name, plan.id))
     }
 
     pub fn download_progress(&self, plan_id: &str) -> Option<OcrDownloadProgress> {
@@ -389,7 +505,7 @@ impl OcrService {
         Ok(out)
     }
 
-    fn spawn_download(&self, plan: OcrPlan) {
+    fn spawn_download(&self, plan: OcrPlan, select_when_idle: bool) {
         let service = self.clone();
         let plan_id = plan.id.clone();
         thread::spawn(move || {
@@ -406,12 +522,22 @@ impl OcrService {
                     .insert(progress_plan_id.clone(), progress);
                 inner.condvar.notify_all();
             };
-            let result = download_and_install_plan(
+            let cancel_service = service.clone();
+            let cancel_plan_id = plan_id.clone();
+            let cancelled = move || {
+                cancel_service
+                    .lock_state()
+                    .cancel_requests
+                    .contains(&cancel_plan_id)
+            };
+            let result = download_and_install_plan_cancellable(
                 &service.inner.paths.models_root,
                 &plan,
                 &mut on_progress,
+                &cancelled,
             );
             drop(on_progress);
+            drop(cancelled);
 
             let inner = &service.inner;
             let mut state = inner
@@ -419,6 +545,7 @@ impl OcrService {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.active_downloads.remove(&plan_id);
+            state.cancel_requests.remove(&plan_id);
             match result {
                 Ok(()) => {
                     state.last_errors.remove(&plan_id);
@@ -428,12 +555,17 @@ impl OcrService {
                     if state.pending_current.as_deref() == Some(plan_id.as_str()) {
                         state.settings.current_plan = Some(plan_id.clone());
                         state.pending_current = None;
-                    } else if state.settings.current_plan.is_none() {
+                    } else if select_when_idle && state.settings.current_plan.is_none() {
                         state.settings.current_plan = Some(plan_id.clone());
                     }
                     match state.settings.save_to(&inner.paths.config_file) {
                         Ok(()) => state.config_error = None,
                         Err(error) => state.config_error = Some(error.to_string()),
+                    }
+                }
+                Err(OcrError::Cancelled(_)) => {
+                    if state.pending_current.as_deref() == Some(plan_id.as_str()) {
+                        state.pending_current = None;
                     }
                 }
                 Err(error) => {
@@ -905,6 +1037,110 @@ mod tests {
         service.wait_for_download("slow-plan");
         server.join().expect("server thread");
         assert_eq!(service.status("slow-plan").unwrap(), OcrPlanStatus::Ready);
+    }
+
+    #[test]
+    fn in_flight_download_can_be_cancelled_cleanly() {
+        let dir = TempDir::new("cancel");
+        let paths = test_paths(&dir.path);
+        let content: Vec<u8> = vec![7_u8; 256 * 1024];
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind server");
+        let address = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let body = content.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut request = [0_u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            std::io::Write::write_all(&mut stream, header.as_bytes()).unwrap();
+            std::io::Write::write_all(&mut stream, &body[..body.len() / 4]).unwrap();
+            std::io::Write::flush(&mut stream).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+            let _ = std::io::Write::write_all(&mut stream, &body[body.len() / 4..]);
+        });
+        let plan = custom_plan(
+            "cancel-plan",
+            "Cancel Plan",
+            format!("http://{address}/model.bin"),
+            &content,
+            sha256_hex(&content),
+        );
+        let registry = OcrRegistry::from_plans(vec![plan]).expect("registry");
+        let service = OcrService::new(paths.clone(), registry);
+        service.set_enabled(true).expect("enable OCR");
+        service.download_plan("cancel-plan").expect("start download");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if service
+                .download_progress("cancel-plan")
+                .is_some_and(|progress| progress.downloaded_bytes > 0)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let message = service.cancel_download("cancel-plan").expect("cancel");
+        assert!(message.contains("Cancellation"));
+        release_tx.send(()).expect("release server");
+        service.wait_for_download("cancel-plan");
+        server.join().expect("server thread");
+
+        assert_eq!(
+            service.status("cancel-plan").unwrap(),
+            OcrPlanStatus::NotDownloaded
+        );
+        assert!(service.last_error("cancel-plan").is_none());
+        assert!(service.settings().installed_plans.is_empty());
+        assert!(service.settings().current_plan.is_none());
+        let plan_dir = paths.models_root.join("cancel-plan");
+        if plan_dir.exists() {
+            let leftovers: Vec<_> = std::fs::read_dir(&plan_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".part"))
+                .collect();
+            assert!(leftovers.is_empty(), "leftover partial files: {leftovers:?}");
+        }
+    }
+
+    #[test]
+    fn downloaded_plan_can_be_removed_and_clears_installed_state() {
+        let dir = TempDir::new("remove");
+        let paths = test_paths(&dir.path);
+        let content = b"removable model bytes".to_vec();
+        let source = dir.path.join("source.bin");
+        std::fs::write(&source, &content).expect("write source fixture");
+        let plan = custom_plan(
+            "remove-plan",
+            "Remove Plan",
+            format!("file://{}", source.display()),
+            &content,
+            sha256_hex(&content),
+        );
+        let registry = OcrRegistry::from_plans(vec![plan]).expect("registry");
+        let service = OcrService::new(paths.clone(), registry);
+        service.set_enabled(true).expect("enable OCR");
+        service.download_plan("remove-plan").expect("start download");
+        service.wait_for_download("remove-plan");
+        assert_eq!(service.status("remove-plan").unwrap(), OcrPlanStatus::Ready);
+        assert_eq!(service.settings().installed_plans, vec!["remove-plan"]);
+        assert!(service.settings().current_plan.is_none());
+
+        let message = service.remove_plan("remove-plan").expect("remove plan");
+        assert!(message.contains("Removed"));
+        assert!(!paths.models_root.join("remove-plan").exists());
+        assert!(service.settings().installed_plans.is_empty());
+        assert!(service.settings().current_plan.is_none());
+        assert_eq!(
+            service.status("remove-plan").unwrap(),
+            OcrPlanStatus::NotDownloaded
+        );
     }
 
     #[test]

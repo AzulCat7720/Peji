@@ -115,6 +115,8 @@ pub enum ConfigCommand {
     Init,
     /// `/reload`: re-read the config file and apply it immediately.
     Reload,
+    /// `/settings`: open the graphical settings interface.
+    Settings,
 }
 
 /// `/help` command variants.
@@ -159,7 +161,10 @@ pub fn parse_command_bar(input: &str) -> Result<CommandBarCommand, CommandParseE
         parse_ocr_command(input).map(CommandBarCommand::Ocr)
     } else if name.eq_ignore_ascii_case("meta") {
         parse_meta_command(input).map(CommandBarCommand::Meta)
-    } else if name.eq_ignore_ascii_case("config") || name.eq_ignore_ascii_case("reload") {
+    } else if name.eq_ignore_ascii_case("config")
+        || name.eq_ignore_ascii_case("reload")
+        || name.eq_ignore_ascii_case("settings")
+    {
         parse_config_command(input).map(CommandBarCommand::Config)
     } else if name.eq_ignore_ascii_case("help") {
         parse_help_command(input).map(CommandBarCommand::Help)
@@ -230,6 +235,10 @@ pub fn parse_config_command(input: &str) -> Result<ConfigCommand, CommandParseEr
     if normalized == "reload" {
         expect_no_arguments("reload", &args)?;
         return Ok(ConfigCommand::Reload);
+    }
+    if normalized == "settings" {
+        expect_no_arguments("settings", &args)?;
+        return Ok(ConfigCommand::Settings);
     }
     if normalized != "config" {
         return Err(CommandParseError::UnknownCommand(normalized));

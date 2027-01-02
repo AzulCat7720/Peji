@@ -27,9 +27,12 @@ pub use command_bar::{
     help_overview, help_topic,
 };
 pub use config::{
-    Action, AliasMap, BindingSource, ConfigError, ConfigWarning, KeyBinding, KeyCode,
-    LoadedConfig, ResolvedKeybindings, default_bindings, load_config, parse_command_bar_with_aliases,
-    render_default_config_toml, write_default_config,
+    Action, AliasMap, BindingSource, ConfigError, ConfigWarning, DEFAULT_HISTORY_LIMIT,
+    GeneralSettings, KeyBinding, KeyCode, LoadedConfig, MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT,
+    ResolvedKeybindings, default_bindings, keybinding_conflict, load_config,
+    parse_command_bar_with_aliases, remove_alias, render_default_config_toml, reset_all_keybindings,
+    reset_keybinding, save_alias, set_history_limit, set_keybinding, set_metadata_backup,
+    write_default_config,
 };
 pub use metadata::{
     ExifInfo, FileBasicInfo, FileMetadata, GpsInfo, IptcInfo, MAX_METADATA_BLOCK_BYTES,
@@ -51,8 +54,8 @@ pub use ocr::{
     OcrDownloadProgress, OcrError, OcrImageRegion, OcrModelFile, OcrPaths, OcrPlan,
     OcrPlanListing, OcrPlanStatus, OcrRecognition, OcrRegistry, OcrService, OcrSettings,
     OcrUseOutcome, PpOcrBackend, builtin_ocr_plans, crop_doc_region, determine_plan_status,
-    download_and_install_plan, filter_spans_by_confidence, map_region_spans_to_doc_space,
-    parse_character_dict, plan_directory,
+    download_and_install_plan, download_and_install_plan_cancellable, filter_spans_by_confidence,
+    format_size, map_region_spans_to_doc_space, parse_character_dict, plan_directory,
 };
 pub use page::PageCursor;
 pub use pdf_text::{

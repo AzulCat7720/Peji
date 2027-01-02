@@ -11,16 +11,39 @@ pub const HISTORY_LIMIT: usize = 500;
 
 static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-/// Persistent command history file (one command per line, capped at 500
-/// entries, consecutive duplicates collapsed).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Persistent command history file (one command per line, capped at the
+/// configured limit — 500 by default — with consecutive duplicates collapsed).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandHistory {
     entries: Vec<String>,
+    limit: usize,
+}
+
+impl Default for CommandHistory {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            limit: HISTORY_LIMIT,
+        }
+    }
 }
 
 impl CommandHistory {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Set the maximum number of retained entries, trimming oldest entries.
+    pub fn set_limit(&mut self, limit: usize) {
+        self.limit = limit.max(1);
+        if self.entries.len() > self.limit {
+            let overflow = self.entries.len() - self.limit;
+            self.entries.drain(0..overflow);
+        }
     }
 
     pub fn entries(&self) -> &[String] {
@@ -50,8 +73,8 @@ impl CommandHistory {
             return false;
         }
         self.entries.push(sanitized);
-        if self.entries.len() > HISTORY_LIMIT {
-            let overflow = self.entries.len() - HISTORY_LIMIT;
+        if self.entries.len() > self.limit {
+            let overflow = self.entries.len() - self.limit;
             self.entries.drain(0..overflow);
         }
         true
@@ -410,6 +433,12 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
         examples: &["/help", "/help zoom", "/help open"],
     },
     CommandDoc {
+        name: "settings",
+        summary: "Open the graphical settings interface (Ctrl+Comma).",
+        usage: "/settings",
+        examples: &["/settings"],
+    },
+    CommandDoc {
         name: "open",
         summary: "Open a specific file (quote paths containing spaces).",
         usage: "/open <path>",
@@ -593,6 +622,22 @@ mod tests {
     }
 
     #[test]
+    fn history_limit_is_configurable_and_trims_existing_entries() {
+        let mut history = CommandHistory::new();
+        for index in 0..8 {
+            history.record(format!("cmd {index}"));
+        }
+        history.set_limit(3);
+        assert_eq!(history.limit(), 3);
+        assert_eq!(history.entries(), &["cmd 5", "cmd 6", "cmd 7"]);
+        history.record("cmd 8");
+        assert_eq!(history.entries(), &["cmd 6", "cmd 7", "cmd 8"]);
+        history.set_limit(0);
+        assert_eq!(history.limit(), 1);
+        assert_eq!(history.entries(), &["cmd 8"]);
+    }
+
+    #[test]
     fn history_navigator_does_not_autofill_and_restores_draft() {
         let mut history = CommandHistory::new();
         history.record("one");
@@ -667,7 +712,7 @@ mod tests {
         let all = completion_candidates("");
         for expected in [
             "zoom", "fit", "next", "prev", "rot", "quit", "page", "copy", "ocr", "meta",
-            "config", "reload", "help", "open", "goto",
+            "config", "reload", "help", "settings", "open", "goto",
         ] {
             assert!(
                 all.iter().any(|candidate| candidate == expected),
@@ -733,7 +778,7 @@ mod tests {
     fn help_documents_every_command_with_summary_usage_and_example() {
         for expected in [
             "next", "prev", "zoom", "page", "fit", "rot", "copy", "ocr", "meta", "config",
-            "reload", "help", "open", "goto", "quit",
+            "reload", "help", "settings", "open", "goto", "quit",
         ] {
             let doc = find_command_doc(expected).unwrap_or_else(|| panic!("missing {expected}"));
             assert!(!doc.summary.trim().is_empty(), "empty summary for {expected}");

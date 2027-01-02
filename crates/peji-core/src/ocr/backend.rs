@@ -41,6 +41,7 @@ pub enum OcrError {
         plan: String,
         reason: String,
     },
+    Cancelled(String),
     ModelNotReady(String),
 }
 
@@ -90,6 +91,7 @@ impl fmt::Display for OcrError {
             Self::PlanUnavailable { plan, reason } => {
                 write!(f, "OCR scheme '{plan}' is not available: {reason}")
             }
+            Self::Cancelled(plan) => write!(f, "OCR download cancelled for scheme '{plan}'"),
             Self::ModelNotReady(message) => write!(f, "OCR model is not ready: {message}"),
         }
     }
