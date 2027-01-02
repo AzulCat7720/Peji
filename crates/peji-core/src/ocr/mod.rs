@@ -1,0 +1,20 @@
+//! Pluggable OCR backend contract and scheme management skeleton.
+//!
+//! This slice intentionally does **not** include a real OCR engine or model
+//! inference. It defines the backend boundary, the built-in scheme registry,
+//! model directory/status rules, background download + SHA-256 verification,
+//! and persisted OCR settings. The UI shell only calls into this module.
+
+mod backend;
+mod download;
+mod registry;
+mod service;
+mod settings;
+mod storage;
+
+pub use backend::{FakeOcrBackend, OcrBackend, OcrError, OcrImageRegion};
+pub use download::{OcrDownloadProgress, download_and_install_plan};
+pub use registry::{OcrModelFile, OcrPlan, OcrRegistry, builtin_ocr_plans};
+pub use service::{OcrPaths, OcrPlanListing, OcrService, OcrUseOutcome};
+pub use settings::OcrSettings;
+pub use storage::{OcrPlanStatus, determine_plan_status, plan_directory};

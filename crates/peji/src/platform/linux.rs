@@ -2,6 +2,16 @@ use std::path::{Path, PathBuf};
 
 use super::{SystemFont, read_font_file};
 
+/// Linux config directory: `$XDG_CONFIG_HOME/peji` or `$HOME/.config/peji`.
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(xdg).join("peji"));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".config").join("peji"))
+}
+
 /// Common Linux system font locations for CJK-capable fonts.
 ///
 /// Noto Sans CJK `.ttc` collections contain JP/KR/SC/TC/HK faces in that

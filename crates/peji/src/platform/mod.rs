@@ -32,6 +32,40 @@ pub(crate) fn load_system_cjk_font() -> Option<SystemFont> {
     None
 }
 
+/// Platform config directory for Peji (not created until a setting is saved).
+///
+/// * Linux: `$XDG_CONFIG_HOME/peji` or `$HOME/.config/peji`
+/// * macOS: `$HOME/Library/Application Support/peji`
+/// * Windows: `%APPDATA%\\peji`
+#[cfg(target_os = "linux")]
+pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
+    linux::config_dir()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
+    macos::config_dir()
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
+    windows::config_dir()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// Shared config file and OCR model root for the current platform.
+pub(crate) fn ocr_paths() -> Option<peji_core::OcrPaths> {
+    let dir = config_dir()?;
+    Some(peji_core::OcrPaths {
+        config_file: dir.join("config.toml"),
+        models_root: dir.join("ocr"),
+    })
+}
+
 /// Platform file name for the external PDFium dynamic library.
 #[cfg(target_os = "linux")]
 pub(crate) const PDFIUM_LIBRARY_FILENAME: &str = "libpdfium.so";

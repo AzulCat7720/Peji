@@ -2,6 +2,18 @@ use std::path::{Path, PathBuf};
 
 use super::{SystemFont, read_font_file};
 
+/// macOS config directory: `$HOME/Library/Application Support/peji`.
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("peji")
+        })
+}
+
 /// Common macOS system locations for CJK-capable fonts.
 ///
 /// `PingFang.ttc` (苹方) and `STHeiti Medium/Light.ttc` (华文黑体) ship with

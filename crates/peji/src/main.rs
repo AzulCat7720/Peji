@@ -19,14 +19,17 @@ use pdf_source::{
     INITIAL_PDF_SCALE, PdfSource, extract_pdf_page_text, is_pdf_path, load_pdf_document,
     render_pdf_page,
 };
-use peji_core::{PageCursor, Playlist, TextSelection, Viewport, parse_command, view_to_doc};
+use peji_core::{
+    CommandBarCommand, OcrCommand, OcrService, PageCursor, Playlist, TextSelection, Viewport,
+    parse_command_bar, view_to_doc,
+};
 use render_plan::plan_render;
 use svg_source::{
     INITIAL_SVG_SCALE, SvgDocument, is_svg_path, load_svg_document, render_svg_document,
 };
 
 const COMMAND_HINT: &str =
-    "next | prev | zoom <factor> | page <number> | copy | fit | rot | quit";
+    "next | prev | zoom <factor> | page <number> | copy | fit | rot | ocr on|off|list|use <scheme> | quit";
 const STATUS_MESSAGE_DURATION: Duration = Duration::from_secs(3);
 
 /// The command bar opens on the typed `/` character, not on a physical key.
@@ -285,6 +288,8 @@ struct PejiApp {
     rerender_due: Option<Instant>,
     text_selection: TextSelection,
     selection_drag_anchor: Option<DocPoint>,
+    ocr: Option<OcrService>,
+    pending_ocr_commands: Vec<OcrCommand>,
     status: Option<StatusMessage>,
 }
 
@@ -302,6 +307,8 @@ impl PejiApp {
             pending_document_id = Some(loader.request_document(path, &cc.egui_ctx));
         }
 
+        let ocr = platform::ocr_paths().map(OcrService::with_builtin_registry);
+
         Self {
             playlist,
             image: None,
@@ -318,16 +325,27 @@ impl PejiApp {
             rerender_due: None,
             text_selection: TextSelection::new(),
             selection_drag_anchor: None,
+            ocr,
+            pending_ocr_commands: Vec::new(),
             status: None,
         }
     }
 
     fn set_status(&mut self, text: impl Into<String>, ctx: &egui::Context) {
+        self.set_status_with_duration(text, ctx, STATUS_MESSAGE_DURATION);
+    }
+
+    fn set_status_with_duration(
+        &mut self,
+        text: impl Into<String>,
+        ctx: &egui::Context,
+        duration: Duration,
+    ) {
         self.status = Some(StatusMessage {
             text: text.into(),
-            expires_at: Instant::now() + STATUS_MESSAGE_DURATION,
+            expires_at: Instant::now() + duration,
         });
-        ctx.request_repaint_after(STATUS_MESSAGE_DURATION);
+        ctx.request_repaint_after(duration);
     }
 
     fn poll_loader(&mut self, ctx: &egui::Context) {
@@ -661,6 +679,24 @@ impl PejiApp {
         }
     }
 
+    fn apply_ocr_command(&mut self, command: OcrCommand, ctx: &egui::Context) {
+        let is_list = matches!(command, OcrCommand::List);
+        let result = match &self.ocr {
+            Some(service) => service.run_command(command).map_err(|error| error.to_string()),
+            None => Err("OCR config directory is unavailable on this platform".to_string()),
+        };
+        match result {
+            Ok(message) => {
+                if is_list {
+                    self.set_status_with_duration(message, ctx, Duration::from_secs(10));
+                } else {
+                    self.set_status(message, ctx);
+                }
+            }
+            Err(error) => self.set_status(error, ctx),
+        }
+    }
+
     fn handle_command_bar_input(&mut self, ui: &mut egui::Ui) {
         if self.command_bar.open {
             if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -669,10 +705,14 @@ impl PejiApp {
             }
             if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 let input = self.command_bar.input.clone();
-                match parse_command(&input) {
-                    Ok(command) => {
+                match parse_command_bar(&input) {
+                    Ok(CommandBarCommand::Core(command)) => {
                         self.command_bar.close();
                         self.pending_commands.push(command);
+                    }
+                    Ok(CommandBarCommand::Ocr(command)) => {
+                        self.command_bar.close();
+                        self.pending_ocr_commands.push(command);
                     }
                     Err(error) => {
                         self.command_bar.error = Some(error.to_string());
@@ -892,6 +932,10 @@ impl PejiApp {
             let commands = std::mem::take(&mut self.pending_commands);
             for command in commands {
                 self.apply_command(command, view_size, ui.ctx());
+            }
+            let ocr_commands = std::mem::take(&mut self.pending_ocr_commands);
+            for command in ocr_commands {
+                self.apply_ocr_command(command, ui.ctx());
             }
 
             if selection_finished

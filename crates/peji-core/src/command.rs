@@ -36,6 +36,77 @@ impl fmt::Display for CommandParseError {
 
 impl std::error::Error for CommandParseError {}
 
+/// OCR management commands parsed from `/ocr ...` input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OcrCommand {
+    On,
+    Off,
+    List,
+    Use { plan: String },
+}
+
+/// Parsed `/` command-bar entry: either a core [`Command`] or an OCR
+/// management [`OcrCommand`]. OCR management commands are handled separately
+/// by `peji_core::ocr::OcrService` and do not extend `core_types::Command`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CommandBarCommand {
+    Core(Command),
+    Ocr(OcrCommand),
+}
+
+/// Parse one command-bar line into the appropriate command bus entry.
+pub fn parse_command_bar(input: &str) -> Result<CommandBarCommand, CommandParseError> {
+    let (name, _) = split_command_line(input)?;
+    if name.eq_ignore_ascii_case("ocr") {
+        parse_ocr_command(input).map(CommandBarCommand::Ocr)
+    } else {
+        parse_command(input).map(CommandBarCommand::Core)
+    }
+}
+
+/// Parse an `/ocr on|off|list|use <scheme>` command.
+///
+/// Accepts input with or without the leading `/` trigger, matching
+/// [`parse_command`]. Non-OCR command names yield
+/// [`CommandParseError::UnknownCommand`].
+pub fn parse_ocr_command(input: &str) -> Result<OcrCommand, CommandParseError> {
+    let (name, args) = split_command_line(input)?;
+    let normalized = name.to_ascii_lowercase();
+    if normalized != "ocr" {
+        return Err(CommandParseError::UnknownCommand(normalized));
+    }
+    let Some(subcommand) = args.first() else {
+        return Err(CommandParseError::MissingArgument(
+            "/ocr on|off|list|use <scheme>",
+        ));
+    };
+    let rest = &args[1..];
+    match subcommand.to_ascii_lowercase().as_str() {
+        "on" => {
+            expect_no_arguments("ocr on", rest)?;
+            Ok(OcrCommand::On)
+        }
+        "off" => {
+            expect_no_arguments("ocr off", rest)?;
+            Ok(OcrCommand::Off)
+        }
+        "list" => {
+            expect_no_arguments("ocr list", rest)?;
+            Ok(OcrCommand::List)
+        }
+        "use" => {
+            match rest {
+                [] => Err(CommandParseError::MissingArgument("/ocr use <scheme>")),
+                [plan] => Ok(OcrCommand::Use {
+                    plan: (*plan).to_string(),
+                }),
+                _ => Err(CommandParseError::UnexpectedArguments("ocr use".to_string())),
+            }
+        }
+        other => Err(CommandParseError::UnknownCommand(format!("ocr {other}"))),
+    }
+}
+
 /// Parse one command-bar line into a [`Command`].
 ///
 /// Leading/trailing whitespace and an optional leading `/` trigger are ignored.
@@ -262,6 +333,70 @@ mod tests {
             parse_command("/copy all"),
             Err(CommandParseError::UnexpectedArguments(name)) if name == "copy"
         ));
+    }
+
+    #[test]
+    fn parses_ocr_management_commands() {
+        assert_eq!(parse_ocr_command("/ocr on"), Ok(OcrCommand::On));
+        assert_eq!(parse_ocr_command("OCR OFF"), Ok(OcrCommand::Off));
+        assert_eq!(parse_ocr_command("  /ocr list  "), Ok(OcrCommand::List));
+        assert_eq!(
+            parse_ocr_command("/ocr use pp-ocrv6-tiny"),
+            Ok(OcrCommand::Use {
+                plan: "pp-ocrv6-tiny".to_string()
+            })
+        );
+        assert_eq!(
+            parse_command_bar("/ocr use PP-OCRv6 Tiny"),
+            Err(CommandParseError::UnexpectedArguments(
+                "ocr use".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_command_bar("/ocr list"),
+            Ok(CommandBarCommand::Ocr(OcrCommand::List))
+        );
+        assert_eq!(
+            parse_command_bar("/copy"),
+            Ok(CommandBarCommand::Core(Command::CopySelection))
+        );
+        assert_eq!(
+            parse_command_bar("/next"),
+            Ok(CommandBarCommand::Core(Command::Next))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_ocr_command_forms() {
+        assert_eq!(
+            parse_ocr_command("/ocr"),
+            Err(CommandParseError::MissingArgument(
+                "/ocr on|off|list|use <scheme>"
+            ))
+        );
+        assert_eq!(
+            parse_ocr_command("/ocr use"),
+            Err(CommandParseError::MissingArgument("/ocr use <scheme>"))
+        );
+        assert_eq!(
+            parse_ocr_command("/ocr on now"),
+            Err(CommandParseError::UnexpectedArguments("ocr on".to_string()))
+        );
+        assert_eq!(
+            parse_ocr_command("/ocr use a b"),
+            Err(CommandParseError::UnexpectedArguments("ocr use".to_string()))
+        );
+        assert_eq!(
+            parse_ocr_command("/ocr frobnicate"),
+            Err(CommandParseError::UnknownCommand(
+                "ocr frobnicate".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_ocr_command("/next"),
+            Err(CommandParseError::UnknownCommand("next".to_string()))
+        );
+        assert_eq!(parse_ocr_command("/"), Err(CommandParseError::Empty));
     }
 
     #[test]

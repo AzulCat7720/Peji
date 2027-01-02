@@ -6,3 +6,12 @@ license.workspace = true
 
 [dependencies]
 core-types = { path = "../core-types" }
+# Settings persistence (TOML config) and built-in OCR manifest parsing.
+# `toml` + `serde` are small, pure-Rust crates with no async/runtime stack.
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+# Lightweight blocking HTTP client; `tls` pulls rustls + webpki-roots so HTTPS
+# works on Windows/Linux/macOS without OpenSSL or an async runtime.
+ureq = { version = "2.12", default-features = false, features = ["tls"] }
+# Streaming SHA-256 verification for downloaded model files.
+sha2 = "0.10"

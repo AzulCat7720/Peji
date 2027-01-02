@@ -4,13 +4,23 @@
 //! parsing. It has no dependency on egui/eframe or any other GUI library.
 
 mod command;
+pub mod ocr;
 mod page;
 mod pdf_text;
 mod playlist;
 mod text_selection;
 mod viewport;
 
-pub use command::{CommandParseError, parse_command};
+pub use command::{
+    CommandBarCommand, CommandParseError, OcrCommand, parse_command, parse_command_bar,
+    parse_ocr_command,
+};
+pub use ocr::{
+    FakeOcrBackend, OcrBackend, OcrDownloadProgress, OcrError, OcrImageRegion, OcrModelFile,
+    OcrPaths, OcrPlan, OcrPlanListing, OcrPlanStatus, OcrRegistry, OcrService, OcrSettings,
+    OcrUseOutcome, builtin_ocr_plans, determine_plan_status, download_and_install_plan,
+    plan_directory,
+};
 pub use page::PageCursor;
 pub use pdf_text::{
     pdf_char_to_text_span, pdf_point_to_doc_point, pdf_rect_to_doc_rect, pdf_text_span,

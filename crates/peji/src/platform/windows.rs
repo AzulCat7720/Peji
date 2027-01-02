@@ -2,6 +2,13 @@ use std::path::PathBuf;
 
 use super::{SystemFont, read_font_file};
 
+/// Windows config directory: `%APPDATA%\peji`.
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .filter(|value| !value.is_empty())
+        .map(|appdata| PathBuf::from(appdata).join("peji"))
+}
+
 /// Common CJK-capable fonts shipped with Windows (Microsoft YaHei, SimSun,
 /// SimHei, DengXian).
 const CANDIDATES: &[(&str, u32)] = &[
