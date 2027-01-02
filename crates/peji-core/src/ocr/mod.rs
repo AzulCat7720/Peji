@@ -20,9 +20,15 @@ pub use backend::{
 pub use download::{
     OcrDownloadProgress, download_and_install_plan, download_and_install_plan_cancellable,
 };
-pub use ppocr::{DEFAULT_OCR_CONFIDENCE_THRESHOLD, PpOcrBackend, parse_character_dict};
+pub use ppocr::{
+    DEFAULT_OCR_CONFIDENCE_THRESHOLD, PpOcrBackend, parse_character_dict,
+    parse_character_dict_with_format,
+};
 pub use region::{CroppedOcrRegion, crop_doc_region, map_region_spans_to_doc_space};
-pub use registry::{OcrModelFile, OcrPlan, OcrRegistry, builtin_ocr_plans};
+pub use registry::{
+    OcrDetectorSpec, OcrDictFormat, OcrModelFile, OcrPipelineSpec, OcrPlan, OcrRecognizerSpec,
+    OcrRegistry, OcrScript, builtin_ocr_plans,
+};
 pub use service::{OcrPaths, OcrPlanListing, OcrRecognition, OcrService, OcrUseOutcome};
 pub use settings::OcrSettings;
 pub use storage::{OcrPlanStatus, determine_plan_status, format_size, plan_directory};

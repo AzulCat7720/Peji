@@ -688,7 +688,10 @@ impl OcrService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ocr::{OcrModelFile, OcrPlanStatus, OcrRegistry, storage::write_ready_marker};
+    use crate::ocr::{
+        OcrModelFile, OcrPipelineSpec, OcrPlanStatus, OcrRecognizerSpec, OcrRegistry,
+        storage::write_ready_marker,
+    };
     use std::net::TcpListener;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -750,6 +753,10 @@ mod tests {
                 sha256,
                 size_bytes: content.len() as u64,
             }],
+            pipeline: OcrPipelineSpec::ppocr_default(
+                "model.bin",
+                vec![OcrRecognizerSpec::ppocr_default("model.bin", "model.bin")],
+            ),
             unavailable_reason: None,
         }
     }
@@ -830,6 +837,10 @@ mod tests {
             name: "Bad ONNX".to_string(),
             languages: vec!["en".to_string()],
             files,
+            pipeline: OcrPipelineSpec::ppocr_default(
+                "det.onnx",
+                vec![OcrRecognizerSpec::ppocr_default("rec.onnx", "dict.yml")],
+            ),
             unavailable_reason: None,
         };
         make_ready_plan(&paths.models_root, &plan);
@@ -861,17 +872,11 @@ mod tests {
         assert!(listing.contains("PP-OCRv6 Tiny (Chinese + English)"));
         assert!(listing.contains("pp-ocrv5-multilingual"));
         assert!(listing.contains("PP-OCRv5 Standard Multilingual"));
+        assert!(listing.contains("[zh,zh-Hant,en,ja,ko,fr,de,es,ru]"));
+        assert!(listing.contains("51.0 MB"));
         assert!(listing.contains("not downloaded"));
-        assert!(listing.contains("not available"));
+        assert!(!listing.contains("not available"));
         assert!(listing.contains("Current scheme: none"));
-
-        // The placeholder scheme is rejected instead of trying to download.
-        let error = service
-            .run_command(OcrCommand::Use {
-                plan: "pp-ocrv5-multilingual".to_string(),
-            })
-            .unwrap_err();
-        assert!(matches!(error, OcrError::PlanUnavailable { .. }));
 
         let off = service.run_command(OcrCommand::Off).expect("disable OCR");
         assert!(off.contains("OCR disabled"));

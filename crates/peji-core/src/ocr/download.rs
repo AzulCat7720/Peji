@@ -276,7 +276,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use crate::ocr::{
-        OcrModelFile, OcrPlanStatus, OcrRegistry, determine_plan_status, plan_directory,
+        OcrModelFile, OcrPipelineSpec, OcrPlanStatus, OcrRecognizerSpec, OcrRegistry,
+        determine_plan_status, plan_directory,
     };
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -343,6 +344,10 @@ mod tests {
                 sha256,
                 size_bytes: content.len() as u64,
             }],
+            pipeline: OcrPipelineSpec::ppocr_default(
+                "model.bin",
+                vec![OcrRecognizerSpec::ppocr_default("model.bin", "model.bin")],
+            ),
             unavailable_reason: None,
         }
     }
