@@ -6,6 +6,7 @@
 mod command;
 mod metadata;
 mod metadata_edit;
+mod metadata_writeback;
 pub mod ocr;
 mod page;
 mod pdf_text;
@@ -25,6 +26,12 @@ pub use metadata::{
 pub use metadata_edit::{
     ApplyOutcome, Change, EditableField, EditableMetadata, MetadataEditError, MetadataEditor,
     MetadataPatch, UndoOutcome, UndoRecord, merge_sidecar_xmp,
+};
+pub use metadata_writeback::{
+    BACKUP_SUFFIX, OperationKind, OperationOutcome, PendingOperation, RestoreOutcome, RestorePlan,
+    SidecarRemoveOutcome, SidecarRemovePlan, WritebackError, WritebackFormat, WritebackManager,
+    WritebackOutcome, WritebackPlan, WritebackPreview, WritebackSettings, WritebackStage,
+    backup_path_for, execute_operation,
 };
 pub use ocr::{
     CroppedOcrRegion, DEFAULT_OCR_CONFIDENCE_THRESHOLD, FakeOcrBackend, OcrBackend,

@@ -8,6 +8,7 @@ mod render_plan;
 mod svg_source;
 mod svg_text;
 mod tool_resolver;
+mod writeback_worker;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -26,16 +27,18 @@ use pdf_source::{
 };
 use peji_core::{
     CommandBarCommand, FileMetadata, MetaCommand, MetadataEditError, MetadataEditor,
-    MetadataPatch, MetadataSource, OcrCommand, OcrError, OcrService, PageCursor, Playlist,
-    TextSelection, UndoRecord, Viewport, crop_doc_region, parse_command_bar, view_to_doc,
+    MetadataPatch, MetadataSource, OcrCommand, OcrError, OcrService, OperationKind,
+    OperationOutcome, PageCursor, Playlist, TextSelection, UndoRecord, Viewport,
+    WritebackManager, WritebackSettings, crop_doc_region, parse_command_bar, view_to_doc,
 };
 use render_plan::plan_render;
 use svg_source::{
     INITIAL_SVG_SCALE, SvgDocument, is_svg_path, load_svg_document, render_svg_document,
 };
+use writeback_worker::WritebackWorker;
 
 const COMMAND_HINT: &str =
-    "next | prev | zoom <factor> | page <number> | copy | meta [copy|gps|diff|apply [--dry-run]|discard|undo] | meta set <field> <value> | meta tag add|remove <tag> | meta unset <field> | fit | rot | ocr on|off|list|use <scheme> | quit";
+    "next | prev | zoom <factor> | page <number> | copy | meta [copy|gps|diff|apply [--dry-run]|discard|undo] | meta set <field> <value> | meta tag add|remove <tag> | meta unset <field> | meta writeback [--dry-run|confirm|cancel] | meta restore [confirm|cancel] | meta sidecar remove [confirm|cancel] | fit | rot | ocr on|off|list|use <scheme> | quit";
 const STATUS_MESSAGE_DURATION: Duration = Duration::from_secs(3);
 
 /// The command bar opens on the typed `/` character, not on a physical key.
@@ -313,6 +316,9 @@ struct PejiApp {
     pending_meta_commands: Vec<MetaCommand>,
     metadata_editor: Option<MetadataEditor>,
     metadata_undo_history: HashMap<PathBuf, Vec<UndoRecord>>,
+    writeback_manager: WritebackManager,
+    writeback_worker: WritebackWorker,
+    pending_writeback_job: Option<u64>,
     status: Option<StatusMessage>,
 }
 
@@ -334,6 +340,15 @@ impl PejiApp {
         }
 
         let ocr = platform::ocr_paths().map(OcrService::with_builtin_registry);
+        let writeback_backup_enabled = platform::ocr_paths()
+            .and_then(|paths| match WritebackSettings::load_from(&paths.config_file) {
+                Ok(settings) => Some(settings.backup),
+                Err(error) => {
+                    eprintln!("[peji] metadata settings: {error}");
+                    None
+                }
+            })
+            .unwrap_or(true);
 
         Self {
             playlist,
@@ -365,6 +380,9 @@ impl PejiApp {
             pending_meta_commands: Vec::new(),
             metadata_editor: None,
             metadata_undo_history: HashMap::new(),
+            writeback_manager: WritebackManager::new(writeback_backup_enabled),
+            writeback_worker: WritebackWorker::new(),
+            pending_writeback_job: None,
             status: None,
         }
     }
@@ -410,10 +428,15 @@ impl PejiApp {
             }
             match result.outcome {
                 Ok(metadata) => {
-                    let mut editor = MetadataEditor::new(&path, metadata.xmp.as_ref());
-                    if let Some(stack) = self.metadata_undo_history.remove(&path) {
-                        editor.restore_undo_stack(stack);
+                    let mut stack = Vec::new();
+                    if let Some(mut old) = self.metadata_editor.take() {
+                        stack.extend(old.take_undo_stack());
                     }
+                    if let Some(history) = self.metadata_undo_history.remove(&path) {
+                        stack.extend(history);
+                    }
+                    let mut editor = MetadataEditor::new(&path, metadata.xmp.as_ref());
+                    editor.restore_undo_stack(stack);
                     self.metadata_editor = Some(editor);
                     self.metadata = Some(metadata);
                     self.metadata_error = None;
@@ -424,6 +447,91 @@ impl PejiApp {
                     self.metadata_error = Some(error);
                 }
             }
+        }
+    }
+
+    fn poll_writeback_worker(&mut self, ctx: &egui::Context) {
+        for result in self.writeback_worker.drain() {
+            if self.pending_writeback_job != Some(result.id) {
+                continue;
+            }
+            self.pending_writeback_job = None;
+            match result.outcome {
+                Ok(OperationOutcome::Writeback(outcome)) => {
+                    let backup = outcome
+                        .backup_path
+                        .as_ref()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_else(|| "disabled by config".to_string());
+                    let diff = outcome.diff.summary();
+                    let diff_text = if diff.is_empty() {
+                        "(no field changes)".to_string()
+                    } else {
+                        diff
+                    };
+                    eprintln!(
+                        "[peji] writeback complete: {} size {} -> {} bytes pixel_sha256 {} backup {}",
+                        outcome.target_path.display(),
+                        outcome.size_before,
+                        outcome.size_after,
+                        outcome.pixel_hash_after,
+                        backup
+                    );
+                    self.set_status_with_duration(
+                        format!(
+                            "Writeback complete: {} ({} → {} bytes; pixel sha256 {} unchanged; backup: {}). {}",
+                            outcome.target_path.display(),
+                            outcome.size_before,
+                            outcome.size_after,
+                            outcome.pixel_hash_after,
+                            backup,
+                            diff_text
+                        ),
+                        ctx,
+                        Duration::from_secs(10),
+                    );
+                    if self.playlist.current_path() == Some(outcome.target_path.as_path()) {
+                        self.refresh_current_metadata(ctx);
+                    }
+                }
+                Ok(OperationOutcome::Restore(outcome)) => {
+                    self.set_status_with_duration(
+                        format!(
+                            "Restore complete: {} from {} ({} bytes; pixel sha256 {})",
+                            outcome.target_path.display(),
+                            outcome.backup_path.display(),
+                            outcome.size_after,
+                            outcome.pixel_hash
+                        ),
+                        ctx,
+                        Duration::from_secs(10),
+                    );
+                    if self.playlist.current_path() == Some(outcome.target_path.as_path()) {
+                        self.refresh_current_metadata(ctx);
+                    }
+                }
+                Ok(OperationOutcome::RemoveSidecar(outcome)) => {
+                    self.set_status_with_duration(
+                        format!("Removed XMP sidecar: {}", outcome.sidecar_path.display()),
+                        ctx,
+                        Duration::from_secs(8),
+                    );
+                    self.refresh_current_metadata(ctx);
+                }
+                Err(error) => {
+                    self.set_status_with_duration(
+                        format!("Metadata {} failed: {error}", result.kind.label()),
+                        ctx,
+                        Duration::from_secs(12),
+                    );
+                }
+            }
+        }
+    }
+
+    fn refresh_current_metadata(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.playlist.current_path().map(Path::to_path_buf) {
+            self.pending_metadata_id = Some(self.metadata_loader.request(path, ctx));
         }
     }
 
@@ -658,6 +766,7 @@ impl PejiApp {
         self.metadata = None;
         self.metadata_error = None;
         self.pending_metadata_id = None;
+        self.writeback_manager.cancel_pending();
         // Privacy default: switching files re-masks exact GPS coordinates even
         // if the previous file had them revealed. The panel open state itself
         // intentionally persists across files.
@@ -787,6 +896,14 @@ impl PejiApp {
     }
 
     fn ensure_no_pending_metadata_edit(&mut self, ctx: &egui::Context) -> bool {
+        if self.pending_writeback_job.is_some() {
+            self.set_status_with_duration(
+                "Metadata writeback is still running; wait for it to finish",
+                ctx,
+                Duration::from_secs(6),
+            );
+            return false;
+        }
         if self.has_pending_metadata_edit() {
             self.set_status_with_duration(
                 "Unsaved metadata changes: run /meta apply or /meta discard before leaving this file",
@@ -934,6 +1051,7 @@ impl PejiApp {
     where
         F: FnOnce(&mut MetadataEditor) -> Result<MetadataPatch, MetadataEditError>,
     {
+        self.writeback_manager.cancel_pending();
         let result = match self.metadata_editor.as_mut() {
             Some(editor) => action(editor),
             None => {
@@ -962,6 +1080,7 @@ impl PejiApp {
     }
 
     fn apply_meta_patch(&mut self, dry_run: bool, ctx: &egui::Context) {
+        self.writeback_manager.cancel_pending();
         let result = match self.metadata_editor.as_mut() {
             Some(editor) => editor.apply(dry_run),
             None => {
@@ -1010,6 +1129,7 @@ impl PejiApp {
     }
 
     fn undo_meta_patch(&mut self, ctx: &egui::Context) {
+        self.writeback_manager.cancel_pending();
         let result = match self.metadata_editor.as_mut() {
             Some(editor) => editor.undo(),
             None => {
@@ -1034,6 +1154,270 @@ impl PejiApp {
                 );
             }
             Err(error) => self.set_status(format!("Metadata undo failed: {error}"), ctx),
+        }
+    }
+
+    fn request_writeback(&mut self, dry_run: bool, ctx: &egui::Context) {
+        if self.pending_writeback_job.is_some() {
+            self.set_status("A metadata operation is already running", ctx);
+            return;
+        }
+        if self.has_pending_metadata_edit() {
+            self.set_status_with_duration(
+                "Unsaved sidecar changes: run /meta apply or /meta discard before writeback",
+                ctx,
+                Duration::from_secs(6),
+            );
+            return;
+        }
+        let Some(path) = self.playlist.current_path().map(Path::to_path_buf) else {
+            self.set_status("No file selected", ctx);
+            return;
+        };
+        if dry_run {
+            match self.writeback_manager.preview_writeback(&path) {
+                Ok(preview) => {
+                    eprintln!(
+                        "[peji] /meta writeback --dry-run -> {}",
+                        preview.plan.target_path.display()
+                    );
+                    eprintln!("{}", preview.plan.summary());
+                    eprintln!("{}", preview.embedded_xmp);
+                    self.set_status_with_duration(
+                        format!(
+                            "Writeback dry run (not written):\n{}\nEmbedded XMP preview printed to log ({} bytes)",
+                            preview.plan.summary(),
+                            preview.embedded_xmp.len()
+                        ),
+                        ctx,
+                        Duration::from_secs(12),
+                    );
+                }
+                Err(error) => self.set_status_with_duration(
+                    format!("Writeback request failed: {error}"),
+                    ctx,
+                    Duration::from_secs(10),
+                ),
+            }
+            return;
+        }
+        match self.writeback_manager.request_writeback(&path) {
+            Ok(plan) => self.set_status_with_duration(
+                format!(
+                    "{}\nNot written yet. Run /meta writeback confirm to proceed, or /meta writeback cancel to abort.",
+                    plan.summary()
+                ),
+                ctx,
+                Duration::from_secs(15),
+            ),
+            Err(error) => self.set_status_with_duration(
+                format!("Writeback request failed: {error}"),
+                ctx,
+                Duration::from_secs(10),
+            ),
+        }
+    }
+
+    fn confirm_writeback(&mut self, ctx: &egui::Context) {
+        if self.has_pending_metadata_edit() {
+            self.set_status_with_duration(
+                "Unsaved sidecar changes: run /meta apply or /meta discard before writeback",
+                ctx,
+                Duration::from_secs(6),
+            );
+            return;
+        }
+        if self.pending_writeback_job.is_some() {
+            self.set_status("Metadata writeback is already running", ctx);
+            return;
+        }
+        match self.writeback_manager.take_pending_for(OperationKind::Writeback) {
+            Ok(operation) => {
+                let id = self.writeback_worker.request(operation, ctx);
+                self.pending_writeback_job = Some(id);
+                self.set_status_with_duration(
+                    "Writeback confirmed: writing temporary file, validating pixels and metadata...",
+                    ctx,
+                    Duration::from_secs(30),
+                );
+            }
+            Err(error) => self.set_status_with_duration(
+                format!("Writeback confirmation failed: {error}"),
+                ctx,
+                Duration::from_secs(10),
+            ),
+        }
+    }
+
+    fn cancel_writeback(&mut self, ctx: &egui::Context) {
+        if self.writeback_manager.cancel_kind(OperationKind::Writeback) {
+            self.set_status("Writeback cancelled; original file unchanged", ctx);
+        } else {
+            self.set_status("No pending writeback confirmation", ctx);
+        }
+    }
+
+    fn request_restore(&mut self, dry_run: bool, ctx: &egui::Context) {
+        if self.pending_writeback_job.is_some() {
+            self.set_status("A metadata operation is already running", ctx);
+            return;
+        }
+        let Some(path) = self.playlist.current_path().map(Path::to_path_buf) else {
+            self.set_status("No file selected", ctx);
+            return;
+        };
+        if dry_run {
+            match self.writeback_manager.preview_restore(&path) {
+                Ok(plan) => {
+                    eprintln!(
+                        "[peji] /meta restore --dry-run -> {}",
+                        plan.target_path.display()
+                    );
+                    eprintln!("{}", plan.summary());
+                    self.set_status_with_duration(
+                        format!("Restore dry run (not written):\n{}", plan.summary()),
+                        ctx,
+                        Duration::from_secs(10),
+                    );
+                }
+                Err(error) => self.set_status_with_duration(
+                    format!("Restore request failed: {error}"),
+                    ctx,
+                    Duration::from_secs(10),
+                ),
+            }
+            return;
+        }
+        match self.writeback_manager.request_restore(&path) {
+            Ok(plan) => self.set_status_with_duration(
+                format!(
+                    "{}\nNot restored yet. Run /meta restore confirm to proceed, or /meta restore cancel to abort.",
+                    plan.summary()
+                ),
+                ctx,
+                Duration::from_secs(15),
+            ),
+            Err(error) => self.set_status_with_duration(
+                format!("Restore request failed: {error}"),
+                ctx,
+                Duration::from_secs(10),
+            ),
+        }
+    }
+
+    fn confirm_restore(&mut self, ctx: &egui::Context) {
+        if self.pending_writeback_job.is_some() {
+            self.set_status("A metadata operation is already running", ctx);
+            return;
+        }
+        match self.writeback_manager.take_pending_for(OperationKind::Restore) {
+            Ok(operation) => {
+                let id = self.writeback_worker.request(operation, ctx);
+                self.pending_writeback_job = Some(id);
+                self.set_status_with_duration(
+                    "Restore confirmed: validating backup and replacing original atomically...",
+                    ctx,
+                    Duration::from_secs(30),
+                );
+            }
+            Err(error) => self.set_status_with_duration(
+                format!("Restore confirmation failed: {error}"),
+                ctx,
+                Duration::from_secs(10),
+            ),
+        }
+    }
+
+    fn cancel_restore(&mut self, ctx: &egui::Context) {
+        if self.writeback_manager.cancel_kind(OperationKind::Restore) {
+            self.set_status("Restore cancelled; original file unchanged", ctx);
+        } else {
+            self.set_status("No pending restore confirmation", ctx);
+        }
+    }
+
+    fn request_remove_sidecar(&mut self, dry_run: bool, ctx: &egui::Context) {
+        if self.pending_writeback_job.is_some() {
+            self.set_status("A metadata operation is already running", ctx);
+            return;
+        }
+        let Some(path) = self.playlist.current_path().map(Path::to_path_buf) else {
+            self.set_status("No file selected", ctx);
+            return;
+        };
+        if dry_run {
+            match self.writeback_manager.preview_remove_sidecar(&path) {
+                Ok(plan) => {
+                    eprintln!(
+                        "[peji] /meta sidecar remove --dry-run -> {}",
+                        plan.sidecar_path.display()
+                    );
+                    eprintln!("{}", plan.summary());
+                    self.set_status_with_duration(
+                        format!("Sidecar remove dry run (not deleted):\n{}", plan.summary()),
+                        ctx,
+                        Duration::from_secs(10),
+                    );
+                }
+                Err(error) => self.set_status_with_duration(
+                    format!("Sidecar remove request failed: {error}"),
+                    ctx,
+                    Duration::from_secs(10),
+                ),
+            }
+            return;
+        }
+        match self.writeback_manager.request_remove_sidecar(&path) {
+            Ok(plan) => self.set_status_with_duration(
+                format!(
+                    "{}\nNot removed yet. Run /meta sidecar remove confirm to proceed, or /meta sidecar remove cancel to abort.",
+                    plan.summary()
+                ),
+                ctx,
+                Duration::from_secs(15),
+            ),
+            Err(error) => self.set_status_with_duration(
+                format!("Sidecar remove request failed: {error}"),
+                ctx,
+                Duration::from_secs(10),
+            ),
+        }
+    }
+
+    fn confirm_remove_sidecar(&mut self, ctx: &egui::Context) {
+        if self.pending_writeback_job.is_some() {
+            self.set_status("A metadata operation is already running", ctx);
+            return;
+        }
+        match self
+            .writeback_manager
+            .take_pending_for(OperationKind::RemoveSidecar)
+        {
+            Ok(operation) => {
+                let id = self.writeback_worker.request(operation, ctx);
+                self.pending_writeback_job = Some(id);
+                self.set_status_with_duration(
+                    "Removing XMP sidecar...",
+                    ctx,
+                    Duration::from_secs(30),
+                );
+            }
+            Err(error) => self.set_status_with_duration(
+                format!("Sidecar remove confirmation failed: {error}"),
+                ctx,
+                Duration::from_secs(10),
+            ),
+        }
+    }
+
+    fn cancel_remove_sidecar(&mut self, ctx: &egui::Context) {
+        if self
+            .writeback_manager
+            .cancel_kind(OperationKind::RemoveSidecar)
+        {
+            self.set_status("Sidecar removal cancelled; sidecar unchanged", ctx);
+        } else {
+            self.set_status("No pending sidecar removal confirmation", ctx);
         }
     }
 
@@ -1098,21 +1482,33 @@ impl PejiApp {
                 }
             }
             MetaCommand::Apply { dry_run } => self.apply_meta_patch(dry_run, ctx),
-            MetaCommand::Discard => match self.metadata_editor.as_mut() {
-                Some(editor) => {
-                    if editor.has_pending() {
-                        editor.discard();
-                        self.set_status("Discarded pending metadata changes", ctx);
-                    } else {
-                        self.set_status("No pending metadata changes", ctx);
+            MetaCommand::Discard => {
+                self.writeback_manager.cancel_pending();
+                match self.metadata_editor.as_mut() {
+                    Some(editor) => {
+                        if editor.has_pending() {
+                            editor.discard();
+                            self.set_status("Discarded pending metadata changes", ctx);
+                        } else {
+                            self.set_status("No pending metadata changes", ctx);
+                        }
+                    }
+                    None => {
+                        let message = self.metadata_unavailable_message();
+                        self.set_status(message, ctx);
                     }
                 }
-                None => {
-                    let message = self.metadata_unavailable_message();
-                    self.set_status(message, ctx);
-                }
-            },
+            }
             MetaCommand::Undo => self.undo_meta_patch(ctx),
+            MetaCommand::Writeback { dry_run } => self.request_writeback(dry_run, ctx),
+            MetaCommand::WritebackConfirm => self.confirm_writeback(ctx),
+            MetaCommand::WritebackCancel => self.cancel_writeback(ctx),
+            MetaCommand::Restore { dry_run } => self.request_restore(dry_run, ctx),
+            MetaCommand::RestoreConfirm => self.confirm_restore(ctx),
+            MetaCommand::RestoreCancel => self.cancel_restore(ctx),
+            MetaCommand::SidecarRemove { dry_run } => self.request_remove_sidecar(dry_run, ctx),
+            MetaCommand::SidecarRemoveConfirm => self.confirm_remove_sidecar(ctx),
+            MetaCommand::SidecarRemoveCancel => self.cancel_remove_sidecar(ctx),
         }
     }
 
@@ -1499,6 +1895,16 @@ impl PejiApp {
             .metadata_editor
             .as_ref()
             .map(|editor| editor.sidecar_path.clone());
+        let pending_confirmation = self.writeback_manager.pending().map(|pending| {
+            let hint = match pending.kind() {
+                OperationKind::Writeback => "/meta writeback confirm | /meta writeback cancel",
+                OperationKind::Restore => "/meta restore confirm | /meta restore cancel",
+                OperationKind::RemoveSidecar => {
+                    "/meta sidecar remove confirm | /meta sidecar remove cancel"
+                }
+            };
+            (pending.kind().label(), hint, pending.summary())
+        });
         let mut close_requested = false;
         egui::Area::new(egui::Id::unique("peji_metadata_panel"))
             .order(egui::Order::Foreground)
@@ -1598,6 +2004,24 @@ impl PejiApp {
                                         .small(),
                                     );
                                 }
+                                if let Some((kind, hint, summary)) = &pending_confirmation {
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("Pending {kind} confirmation"))
+                                            .strong()
+                                            .color(ui.visuals().warn_fg_color),
+                                    );
+                                    for line in summary.lines() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(line)
+                                                    .color(ui.visuals().warn_fg_color),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.label(egui::RichText::new(*hint).small());
+                                }
                             });
                     });
             });
@@ -1692,6 +2116,7 @@ impl eframe::App for PejiApp {
         self.poll_loader(&ctx);
         self.poll_ocr_worker(&ctx);
         self.poll_metadata_loader();
+        self.poll_writeback_worker(&ctx);
 
         self.handle_command_bar_input(ui);
         if self.command_bar.open {

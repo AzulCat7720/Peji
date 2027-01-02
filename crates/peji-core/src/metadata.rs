@@ -605,21 +605,29 @@ fn parse_metadata_inner(
         }
     }
 
-    let mut xmp = svg_xmp;
-    if let Some(info) = xmp.as_mut() {
+    let mut embedded_xmp = svg_xmp;
+    if let Some(info) = embedded_xmp.as_mut() {
         assign_xmp_sources(info, MetadataSource::Embedded);
     }
     if let Some(raw) = blocks.xmp.as_deref() {
-        apply_xmp(raw, "XMP", MetadataSource::Embedded, &mut xmp, warnings);
+        apply_xmp(
+            raw,
+            "XMP",
+            MetadataSource::Embedded,
+            &mut embedded_xmp,
+            warnings,
+        );
     }
-    // A valid sidecar XMP overrides embedded XMP for display. A missing or
-    // corrupt sidecar falls back to embedded XMP with a visible warning; the
-    // editor later refuses to overwrite a corrupt sidecar.
+    // A valid sidecar XMP overrides embedded XMP for display. When a field in
+    // both places has the same value (e.g. after /meta writeback), it is
+    // labelled as embedded since the original file now carries it too.
+    let mut sidecar_xmp = None;
     if let Some(sidecar) = read_sidecar_xmp(path, warnings) {
         match parse_xmp_bytes(&sidecar) {
             Ok(Some(mut info)) => {
                 assign_xmp_sources(&mut info, MetadataSource::Sidecar);
-                xmp = (!info.is_empty()).then_some(info);
+                reconcile_sidecar_sources(&mut info, embedded_xmp.as_ref());
+                sidecar_xmp = Some(info);
             }
             Ok(None) => warnings.push(format!(
                 "XMP sidecar skipped: empty packet ('{}')",
@@ -630,6 +638,10 @@ fn parse_metadata_inner(
             )),
         }
     }
+    let xmp = match sidecar_xmp {
+        Some(info) => (!info.is_empty()).then_some(info),
+        None => embedded_xmp,
+    };
 
     let mut metadata = FileMetadata {
         file_name: path
@@ -1479,6 +1491,71 @@ fn sanitize_text(raw: &str) -> String {
         .to_string()
 }
 
+/// Extract raw embedded XMP payload bytes from a file buffer (no sidecar).
+pub(crate) fn extract_embedded_xmp_xml(path: &Path, data: &[u8]) -> Option<Vec<u8>> {
+    let format = detect_format(path, data);
+    let mut blocks = ExtractedBlocks::default();
+    let mut warnings = Vec::new();
+    match format {
+        Format::Jpeg => scan_jpeg(data, &mut blocks, &mut warnings),
+        Format::Png => scan_png(data, &mut blocks, &mut warnings),
+        Format::WebP => scan_webp(data, &mut blocks, &mut warnings),
+        Format::Pdf => scan_pdf(data, &mut blocks, &mut warnings),
+        Format::Svg | Format::Svgz | Format::Other => {}
+    }
+    blocks.xmp
+}
+
+/// Parse embedded XMP only (ignoring any sidecar), used for writeback
+/// validation after rewriting a temporary image file.
+pub(crate) fn extract_embedded_xmp_info(path: &Path, data: &[u8]) -> Option<XmpInfo> {
+    let xml = extract_embedded_xmp_xml(path, data)?;
+    let mut info = parse_xmp_bytes(&xml).ok()??;
+    assign_xmp_sources(&mut info, MetadataSource::Embedded);
+    (!info.is_empty()).then_some(info)
+}
+
+fn reconcile_sidecar_sources(sidecar: &mut XmpInfo, embedded: Option<&XmpInfo>) {
+    let Some(embedded) = embedded else {
+        return;
+    };
+    if sidecar
+        .title
+        .as_ref()
+        .is_some_and(|value| embedded.title.as_ref() == Some(value))
+    {
+        sidecar.sources.title = Some(MetadataSource::Embedded);
+    }
+    if sidecar
+        .description
+        .as_ref()
+        .is_some_and(|value| embedded.description.as_ref() == Some(value))
+    {
+        sidecar.sources.description = Some(MetadataSource::Embedded);
+    }
+    if sidecar
+        .creator
+        .as_ref()
+        .is_some_and(|value| embedded.creator.as_ref() == Some(value))
+    {
+        sidecar.sources.creator = Some(MetadataSource::Embedded);
+    }
+    if !sidecar.tags.is_empty() && embedded.tags == sidecar.tags {
+        sidecar.sources.tags = Some(MetadataSource::Embedded);
+    }
+    if let (Some(sidecar_rating), Some(embedded_rating)) =
+        (sidecar.rating.as_deref(), embedded.rating.as_deref())
+    {
+        let sidecar_value = sidecar_rating.trim().parse::<i32>();
+        let embedded_value = embedded_rating.trim().parse::<i32>();
+        if sidecar_rating.trim() == embedded_rating.trim()
+            || (sidecar_value.is_ok() && sidecar_value == embedded_value)
+        {
+            sidecar.sources.rating = Some(MetadataSource::Embedded);
+        }
+    }
+}
+
 fn assign_xmp_sources(info: &mut XmpInfo, source: MetadataSource) {
     if info.title.is_some() {
         info.sources.title = Some(source);
@@ -2114,6 +2191,24 @@ mod tests {
             metadata.warnings
         );
         assert_eq!(fs::read(&sidecar).expect("read sidecar"), b"<broken");
+    }
+
+    #[test]
+    fn matching_sidecar_and_embedded_fields_report_embedded_source() {
+        let xml = sample_xmp();
+        let jpeg = jpeg_with_app1(&[xmp_segment(xml)]);
+        let fixture = TempFile::new("jpg", &jpeg);
+        fs::write(sidecar_path_for(fixture.path()), xml).expect("write matching sidecar");
+        let metadata = read_metadata(fixture.path()).expect("metadata should read");
+        let xmp = metadata.xmp.as_ref().expect("XMP present");
+        assert_eq!(xmp.sources.title, Some(MetadataSource::Embedded));
+        assert_eq!(xmp.sources.description, Some(MetadataSource::Embedded));
+        assert_eq!(xmp.sources.creator, Some(MetadataSource::Embedded));
+        assert_eq!(xmp.sources.tags, Some(MetadataSource::Embedded));
+        assert_eq!(xmp.sources.rating, Some(MetadataSource::Embedded));
+        let copy = metadata.to_copy_text(false);
+        assert!(copy.contains("Rating: 5 / 5 [embedded]"));
+        assert!(!copy.contains("[sidecar]"));
     }
 
     #[test]

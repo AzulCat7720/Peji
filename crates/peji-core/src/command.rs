@@ -77,6 +77,24 @@ pub enum MetaCommand {
     Discard,
     /// `/meta undo`: restore the sidecar state before the last apply.
     Undo,
+    /// `/meta writeback [--dry-run]`: request embedded-XMP writeback confirmation.
+    Writeback { dry_run: bool },
+    /// `/meta writeback confirm`: execute the pending writeback.
+    WritebackConfirm,
+    /// `/meta writeback cancel`: cancel the pending writeback.
+    WritebackCancel,
+    /// `/meta restore [--dry-run]`: request restore-from-backup confirmation.
+    Restore { dry_run: bool },
+    /// `/meta restore confirm`: execute the pending restore.
+    RestoreConfirm,
+    /// `/meta restore cancel`: cancel the pending restore.
+    RestoreCancel,
+    /// `/meta sidecar remove [--dry-run]`: request sidecar deletion confirmation.
+    SidecarRemove { dry_run: bool },
+    /// `/meta sidecar remove confirm`: delete the sidecar.
+    SidecarRemoveConfirm,
+    /// `/meta sidecar remove cancel`: cancel sidecar deletion.
+    SidecarRemoveCancel,
 }
 
 /// Parsed `/` command-bar entry: either a core [`Command`], an OCR
@@ -157,7 +175,74 @@ pub fn parse_meta_command(input: &str) -> Result<MetaCommand, CommandParseError>
         "set" => parse_meta_set(&args[1..]),
         "tag" => parse_meta_tag(&args[1..]),
         "unset" => parse_meta_unset(&args[1..]),
+        "writeback" => parse_meta_writeback(&args[1..]),
+        "restore" => parse_meta_restore(&args[1..]),
+        "sidecar" => parse_meta_sidecar(&args[1..]),
         other => Err(CommandParseError::UnknownCommand(format!("meta {other}"))),
+    }
+}
+
+fn parse_meta_writeback(args: &[String]) -> Result<MetaCommand, CommandParseError> {
+    match args {
+        [] => Ok(MetaCommand::Writeback { dry_run: false }),
+        [flag] if flag == "--dry-run" => Ok(MetaCommand::Writeback { dry_run: true }),
+        [subcommand] if subcommand.eq_ignore_ascii_case("confirm") => {
+            Ok(MetaCommand::WritebackConfirm)
+        }
+        [subcommand] if subcommand.eq_ignore_ascii_case("cancel") => {
+            Ok(MetaCommand::WritebackCancel)
+        }
+        [other] => Err(CommandParseError::InvalidMetaArgument(format!(
+            "unknown /meta writeback option: {other}"
+        ))),
+        _ => Err(CommandParseError::UnexpectedArguments(
+            "meta writeback".to_string(),
+        )),
+    }
+}
+
+fn parse_meta_restore(args: &[String]) -> Result<MetaCommand, CommandParseError> {
+    match args {
+        [] => Ok(MetaCommand::Restore { dry_run: false }),
+        [flag] if flag == "--dry-run" => Ok(MetaCommand::Restore { dry_run: true }),
+        [subcommand] if subcommand.eq_ignore_ascii_case("confirm") => {
+            Ok(MetaCommand::RestoreConfirm)
+        }
+        [subcommand] if subcommand.eq_ignore_ascii_case("cancel") => Ok(MetaCommand::RestoreCancel),
+        [other] => Err(CommandParseError::InvalidMetaArgument(format!(
+            "unknown /meta restore option: {other}"
+        ))),
+        _ => Err(CommandParseError::UnexpectedArguments(
+            "meta restore".to_string(),
+        )),
+    }
+}
+
+fn parse_meta_sidecar(args: &[String]) -> Result<MetaCommand, CommandParseError> {
+    let Some(subcommand) = args.first() else {
+        return Err(CommandParseError::MissingArgument(
+            "/meta sidecar remove [confirm|cancel|--dry-run]",
+        ));
+    };
+    if !subcommand.eq_ignore_ascii_case("remove") {
+        return Err(CommandParseError::UnknownCommand(format!(
+            "meta sidecar {}",
+            subcommand.to_ascii_lowercase()
+        )));
+    }
+    match &args[1..] {
+        [] => Ok(MetaCommand::SidecarRemove { dry_run: false }),
+        [flag] if flag == "--dry-run" => Ok(MetaCommand::SidecarRemove { dry_run: true }),
+        [option] if option.eq_ignore_ascii_case("confirm") => {
+            Ok(MetaCommand::SidecarRemoveConfirm)
+        }
+        [option] if option.eq_ignore_ascii_case("cancel") => Ok(MetaCommand::SidecarRemoveCancel),
+        [other] => Err(CommandParseError::InvalidMetaArgument(format!(
+            "unknown /meta sidecar remove option: {other}"
+        ))),
+        _ => Err(CommandParseError::UnexpectedArguments(
+            "meta sidecar remove".to_string(),
+        )),
     }
 }
 
@@ -867,6 +952,102 @@ mod tests {
             parse_meta_command("/meta apply --other"),
             Err(CommandParseError::InvalidMetaArgument(
                 "unknown /meta apply option: --other".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn parses_writeback_restore_and_sidecar_commands() {
+        assert_eq!(
+            parse_meta_command("/meta writeback"),
+            Ok(MetaCommand::Writeback { dry_run: false })
+        );
+        assert_eq!(
+            parse_meta_command("/meta writeback --dry-run"),
+            Ok(MetaCommand::Writeback { dry_run: true })
+        );
+        assert_eq!(
+            parse_meta_command("/meta writeback confirm"),
+            Ok(MetaCommand::WritebackConfirm)
+        );
+        assert_eq!(
+            parse_meta_command("/meta writeback cancel"),
+            Ok(MetaCommand::WritebackCancel)
+        );
+        assert_eq!(
+            parse_meta_command("/meta restore"),
+            Ok(MetaCommand::Restore { dry_run: false })
+        );
+        assert_eq!(
+            parse_meta_command("/meta restore --dry-run"),
+            Ok(MetaCommand::Restore { dry_run: true })
+        );
+        assert_eq!(
+            parse_meta_command("/meta restore confirm"),
+            Ok(MetaCommand::RestoreConfirm)
+        );
+        assert_eq!(
+            parse_meta_command("/meta restore cancel"),
+            Ok(MetaCommand::RestoreCancel)
+        );
+        assert_eq!(
+            parse_meta_command("/meta sidecar remove"),
+            Ok(MetaCommand::SidecarRemove { dry_run: false })
+        );
+        assert_eq!(
+            parse_meta_command("/meta sidecar remove --dry-run"),
+            Ok(MetaCommand::SidecarRemove { dry_run: true })
+        );
+        assert_eq!(
+            parse_meta_command("/meta sidecar remove confirm"),
+            Ok(MetaCommand::SidecarRemoveConfirm)
+        );
+        assert_eq!(
+            parse_meta_command("/meta sidecar remove cancel"),
+            Ok(MetaCommand::SidecarRemoveCancel)
+        );
+        assert_eq!(
+            parse_command_bar("/meta writeback confirm"),
+            Ok(CommandBarCommand::Meta(MetaCommand::WritebackConfirm))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_writeback_restore_and_sidecar_forms() {
+        assert_eq!(
+            parse_meta_command("/meta writeback --other"),
+            Err(CommandParseError::InvalidMetaArgument(
+                "unknown /meta writeback option: --other".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta writeback confirm now"),
+            Err(CommandParseError::UnexpectedArguments(
+                "meta writeback".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta restore later"),
+            Err(CommandParseError::InvalidMetaArgument(
+                "unknown /meta restore option: later".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta sidecar"),
+            Err(CommandParseError::MissingArgument(
+                "/meta sidecar remove [confirm|cancel|--dry-run]"
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta sidecar add"),
+            Err(CommandParseError::UnknownCommand(
+                "meta sidecar add".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta sidecar remove now"),
+            Err(CommandParseError::InvalidMetaArgument(
+                "unknown /meta sidecar remove option: now".to_string()
             ))
         );
     }
