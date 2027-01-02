@@ -1,9 +1,9 @@
 //! Built-in OCR scheme registry.
 //!
 //! A scheme is a set of model files plus metadata (display name, languages,
-//! file list with download URL, SHA-256 and byte size). The built-in URLs and
-//! checksums are placeholders until the real model hosting metadata is filled
-//! in by the next slice (marked with `TODO(slice-2)` below).
+//! file list with download URL, SHA-256 and byte size). PP-OCRv6 Tiny has real
+//! PaddlePaddle model metadata (Apache-2.0); PP-OCRv5 multilingual remains a
+//! clearly marked placeholder for a later slice.
 
 use super::OcrError;
 
@@ -25,11 +25,17 @@ pub struct OcrPlan {
     pub name: String,
     pub languages: Vec<String>,
     pub files: Vec<OcrModelFile>,
+    /// `Some(reason)` for placeholder entries that cannot be selected yet.
+    pub unavailable_reason: Option<String>,
 }
 
 impl OcrPlan {
     pub fn total_size_bytes(&self) -> u64 {
         self.files.iter().map(|file| file.size_bytes).sum()
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.unavailable_reason.is_none()
     }
 }
 
@@ -40,7 +46,7 @@ pub struct OcrRegistry {
 }
 
 impl OcrRegistry {
-    /// Registry with the two built-in schemes (placeholders for now).
+    /// Registry with the two built-in schemes.
     pub fn builtin() -> Self {
         Self::from_plans(builtin_ocr_plans()).expect("built-in OCR registry entries must be valid")
     }
@@ -141,12 +147,12 @@ fn validate_component(kind: &str, value: &str) -> Result<(), OcrError> {
     Ok(())
 }
 
-/// First batch of built-in OCR schemes.
+/// Built-in OCR schemes.
 ///
-/// TODO(slice-2): replace all placeholder URLs, SHA-256 digests and sizes with
-/// the real PP-OCRv6 Tiny / PP-OCRv5 Standard metadata. The `.invalid` domain
-/// is intentionally unreachable so placeholder entries cannot accidentally
-/// download arbitrary content.
+/// PP-OCRv6 Tiny metadata points at the official PaddlePaddle Hugging Face
+/// repositories, pinned to exact commits and fetched through the
+/// `hf-mirror.com` mirror. Every file is verified by SHA-256 before use.
+/// Upstream model license: Apache-2.0 (PaddleOCR / PaddlePaddle).
 pub fn builtin_ocr_plans() -> Vec<OcrPlan> {
     vec![
         OcrPlan {
@@ -156,35 +162,27 @@ pub fn builtin_ocr_plans() -> Vec<OcrPlan> {
             files: vec![
                 OcrModelFile {
                     file_name: "det.onnx".to_string(),
-                    // TODO(slice-2): real download URL.
-                    url: "https://example.invalid/peji-ocr/pp-ocrv6-tiny/det.onnx".to_string(),
-                    // TODO(slice-2): real SHA-256 (placeholder all-zero digest).
-                    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+                    url: "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_tiny_det_onnx/resolve/2ba1506c0380b8f0b03dd142459aac66d4421f6c/inference.onnx".to_string(),
+                    sha256: "193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8"
                         .to_string(),
-                    // TODO(slice-2): real byte size.
-                    size_bytes: 4_800_000,
+                    size_bytes: 1_780_590,
                 },
                 OcrModelFile {
                     file_name: "rec.onnx".to_string(),
-                    // TODO(slice-2): real download URL.
-                    url: "https://example.invalid/peji-ocr/pp-ocrv6-tiny/rec.onnx".to_string(),
-                    // TODO(slice-2): real SHA-256 (placeholder all-zero digest).
-                    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+                    url: "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/2612ab37152ae0a677521bae4e1e3d4fb4cf7c30/inference.onnx".to_string(),
+                    sha256: "9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6"
                         .to_string(),
-                    // TODO(slice-2): real byte size.
-                    size_bytes: 11_500_000,
+                    size_bytes: 4_462_639,
                 },
                 OcrModelFile {
-                    file_name: "dict.txt".to_string(),
-                    // TODO(slice-2): real download URL.
-                    url: "https://example.invalid/peji-ocr/pp-ocrv6-tiny/dict.txt".to_string(),
-                    // TODO(slice-2): real SHA-256 (placeholder all-zero digest).
-                    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+                    file_name: "dict.yml".to_string(),
+                    url: "https://hf-mirror.com/PaddlePaddle/PP-OCRv6_tiny_rec_onnx/resolve/2612ab37152ae0a677521bae4e1e3d4fb4cf7c30/inference.yml".to_string(),
+                    sha256: "66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1"
                         .to_string(),
-                    // TODO(slice-2): real byte size.
-                    size_bytes: 180_000,
+                    size_bytes: 55_571,
                 },
             ],
+            unavailable_reason: None,
         },
         OcrPlan {
             id: "pp-ocrv5-multilingual".to_string(),
@@ -199,41 +197,37 @@ pub fn builtin_ocr_plans() -> Vec<OcrPlan> {
                 "es".to_string(),
                 "ru".to_string(),
             ],
+            // TODO(slice-3): fill real PP-OCRv5 model metadata and wire a
+            // compatible multilingual backend. Placeholder until then.
             files: vec![
                 OcrModelFile {
                     file_name: "det.onnx".to_string(),
-                    // TODO(slice-2): real download URL.
                     url: "https://example.invalid/peji-ocr/pp-ocrv5-multilingual/det.onnx"
                         .to_string(),
-                    // TODO(slice-2): real SHA-256 (placeholder all-zero digest).
                     sha256: "0000000000000000000000000000000000000000000000000000000000000000"
                         .to_string(),
-                    // TODO(slice-2): real byte size.
                     size_bytes: 5_200_000,
                 },
                 OcrModelFile {
                     file_name: "rec.onnx".to_string(),
-                    // TODO(slice-2): real download URL.
                     url: "https://example.invalid/peji-ocr/pp-ocrv5-multilingual/rec.onnx"
                         .to_string(),
-                    // TODO(slice-2): real SHA-256 (placeholder all-zero digest).
                     sha256: "0000000000000000000000000000000000000000000000000000000000000000"
                         .to_string(),
-                    // TODO(slice-2): real byte size.
                     size_bytes: 16_800_000,
                 },
                 OcrModelFile {
                     file_name: "dict.txt".to_string(),
-                    // TODO(slice-2): real download URL.
                     url: "https://example.invalid/peji-ocr/pp-ocrv5-multilingual/dict.txt"
                         .to_string(),
-                    // TODO(slice-2): real SHA-256 (placeholder all-zero digest).
                     sha256: "0000000000000000000000000000000000000000000000000000000000000000"
                         .to_string(),
-                    // TODO(slice-2): real byte size.
                     size_bytes: 320_000,
                 },
             ],
+            unavailable_reason: Some(
+                "placeholder metadata; PP-OCRv5 multilingual is not wired yet".to_string(),
+            ),
         },
     ]
 }
@@ -253,9 +247,40 @@ mod tests {
         assert_eq!(tiny.name, "PP-OCRv6 Tiny (Chinese + English)");
         assert_eq!(tiny.languages, vec!["zh", "en"]);
         assert_eq!(tiny.files.len(), 3);
-        assert!(tiny.total_size_bytes() > 0);
-        assert!(tiny.files.iter().all(|file| file.url.contains(".invalid/")));
-        assert!(tiny.files.iter().all(|file| file.sha256.len() == 64));
+        assert!(tiny.is_available());
+        assert_eq!(tiny.total_size_bytes(), 6_298_800);
+
+        let det = tiny
+            .files
+            .iter()
+            .find(|file| file.file_name == "det.onnx")
+            .unwrap();
+        assert_eq!(det.size_bytes, 1_780_590);
+        assert_eq!(
+            det.sha256,
+            "193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8"
+        );
+        assert!(det.url.contains("PP-OCRv6_tiny_det_onnx"));
+        let rec = tiny
+            .files
+            .iter()
+            .find(|file| file.file_name == "rec.onnx")
+            .unwrap();
+        assert_eq!(rec.size_bytes, 4_462_639);
+        assert_eq!(
+            rec.sha256,
+            "9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6"
+        );
+        let dict = tiny
+            .files
+            .iter()
+            .find(|file| file.file_name == "dict.yml")
+            .unwrap();
+        assert_eq!(dict.size_bytes, 55_571);
+        assert_eq!(
+            dict.sha256,
+            "66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1"
+        );
 
         let multilingual = registry
             .find("PP-OCRv5 Standard Multilingual")
@@ -263,6 +288,14 @@ mod tests {
         assert_eq!(multilingual.id, "pp-ocrv5-multilingual");
         assert!(multilingual.languages.contains(&"zh".to_string()));
         assert!(multilingual.languages.len() > 2);
+        assert!(!multilingual.is_available());
+        assert!(multilingual.unavailable_reason.is_some());
+        assert!(
+            multilingual
+                .files
+                .iter()
+                .all(|file| file.url.contains(".invalid/"))
+        );
         assert_eq!(
             multilingual.total_size_bytes(),
             multilingual

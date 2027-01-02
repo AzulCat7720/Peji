@@ -53,10 +53,26 @@ Peji 使用 `pdfium-render = 0.9.8`（`pdfium_latest` / `pdfium_8179` 绑定，�
 - **探测与报错**：`ToolResolver` 按“程序同目录 → 系统路径”顺序探测；找不到时会显示缺少的库文件名、下载地址和放置位置，不会崩溃。加密 PDF、损坏 PDF、伪装成 `.pdf` 的文件均返回友好错误（加密 PDF 暂不支持密码输入）。
 - **CI 说明**：三端 CI 不安装 PDFium；`cargo check` / `cargo test` / `cargo clippy` 只依赖纯 Rust 解析、页码范围钳制、临时目录模拟的 `ToolResolver` 探测以及损坏文件预校验，因此缺少 PDFium 不会让测试变红。实际渲染 PDF 需要在本机按上述方式放置动态库。
 
+## OCR 模型与许可证（PP-OCRv6 Tiny 中英）
+
+Peji 使用纯 Rust 推理运行时 `rten` 直接加载官方 PaddlePaddle PP-OCRv6 Tiny ONNX 导出模型，不依赖 ONNX Runtime 或 C++ 动态库。模型文件**不提交进 Git 仓库**，仅在用户通过 `/ocr on` + `/ocr use pp-ocrv6-tiny` 选择方案时按需下载到平台配置目录（Linux `~/.config/peji/ocr/pp-ocrv6-tiny/`、Windows `%APPDATA%\peji\ocr\pp-ocrv6-tiny\`、macOS `~/Library/Application Support/peji/ocr/pp-ocrv6-tiny/`），并在落盘前校验 SHA-256 与大小。CI 不下载模型。
+
+- **上游来源**：PaddlePaddle / PaddleOCR 官方 Hugging Face 仓库（Apache License 2.0）：
+  - 检测模型：`PaddlePaddle/PP-OCRv6_tiny_det_onnx`（commit `2ba1506c0380b8f0b03dd142459aac66d4421f6c`）
+  - 识别模型与字典：`PaddlePaddle/PP-OCRv6_tiny_rec_onnx`（commit `2612ab37152ae0a677521bae4e1e3d4fb4cf7c30`）
+  - 下载地址使用 `hf-mirror.com` 镜像上述官方仓库的固定 commit 文件；SHA-256 校验确保与官方文件一致。
+- **文件清单**（总计约 6.3 MB）：
+
+| 本地文件 | 上游文件 | 字节数 | SHA-256 |
+| --- | --- | ---: | --- |
+| `det.onnx` | `PP-OCRv6_tiny_det_onnx/inference.onnx` | 1,780,590 | `193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8` |
+| `rec.onnx` | `PP-OCRv6_tiny_rec_onnx/inference.onnx` | 4,462,639 | `9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6` |
+| `dict.yml` | `PP-OCRv6_tiny_rec_onnx/inference.yml`（从 `character_dict` 读取 6,904 字字典） | 55,571 | `66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1` |
+
+- **许可证**：模型与字典由 PaddlePaddle 发布，采用 **Apache License 2.0**（<https://github.com/PaddlePaddle/PaddleOCR>）。`pp-ocrv5-multilingual` 目前仅保留占位条目，尚未接入，不可下载/使用。
+
 ## 规划中（尚未实现）
 
-- SVG / PDF 原生选字与复制
-- 多语言 OCR 文字识别
 - 元数据查看与非破坏性 `.xmp` 编辑
 
 ## 文档

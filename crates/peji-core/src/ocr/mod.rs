@@ -7,14 +7,20 @@
 
 mod backend;
 mod download;
+mod ppocr;
+mod region;
 mod registry;
 mod service;
 mod settings;
 mod storage;
 
-pub use backend::{FakeOcrBackend, OcrBackend, OcrError, OcrImageRegion};
+pub use backend::{
+    FakeOcrBackend, OcrBackend, OcrError, OcrImageRegion, filter_spans_by_confidence,
+};
 pub use download::{OcrDownloadProgress, download_and_install_plan};
+pub use ppocr::{DEFAULT_OCR_CONFIDENCE_THRESHOLD, PpOcrBackend, parse_character_dict};
+pub use region::{CroppedOcrRegion, crop_doc_region, map_region_spans_to_doc_space};
 pub use registry::{OcrModelFile, OcrPlan, OcrRegistry, builtin_ocr_plans};
-pub use service::{OcrPaths, OcrPlanListing, OcrService, OcrUseOutcome};
+pub use service::{OcrPaths, OcrPlanListing, OcrRecognition, OcrService, OcrUseOutcome};
 pub use settings::OcrSettings;
 pub use storage::{OcrPlanStatus, determine_plan_status, plan_directory};

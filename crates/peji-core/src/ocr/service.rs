@@ -9,8 +9,9 @@ use std::thread;
 use crate::command::OcrCommand;
 
 use super::{
-    OcrDownloadProgress, OcrError, OcrPlan, OcrPlanStatus, OcrRegistry, OcrSettings,
-    determine_plan_status, download::download_and_install_plan, storage::format_size,
+    DEFAULT_OCR_CONFIDENCE_THRESHOLD, OcrBackend, OcrDownloadProgress, OcrError, OcrImageRegion,
+    OcrPlan, OcrPlanStatus, OcrRegistry, OcrSettings, PpOcrBackend, determine_plan_status,
+    download::download_and_install_plan, storage::format_size,
 };
 
 /// Filesystem locations used by OCR. Constructed in the platform module so
@@ -67,10 +68,18 @@ struct OcrState {
     config_error: Option<String>,
 }
 
+/// Result of one OCR request, including wall-clock timing for status output.
+#[derive(Debug, Clone)]
+pub struct OcrRecognition {
+    pub spans: Vec<core_types::TextSpan>,
+    pub elapsed_ms: f64,
+}
+
 struct OcrServiceInner {
     paths: OcrPaths,
     registry: OcrRegistry,
     state: Mutex<OcrState>,
+    backends: Mutex<HashMap<String, Arc<PpOcrBackend>>>,
     condvar: Condvar,
     #[cfg(test)]
     probe_count: std::sync::atomic::AtomicUsize,
@@ -103,6 +112,7 @@ impl OcrService {
                     last_errors: HashMap::new(),
                     config_error,
                 }),
+                backends: Mutex::new(HashMap::new()),
                 condvar: Condvar::new(),
                 #[cfg(test)]
                 probe_count: std::sync::atomic::AtomicUsize::new(0),
@@ -153,6 +163,11 @@ impl OcrService {
         match state.settings.save_to(&self.inner.paths.config_file) {
             Ok(()) => {
                 state.config_error = None;
+                drop(state);
+                if !enabled {
+                    // OCR off must not keep models loaded in memory.
+                    self.lock_backends().clear();
+                }
                 Ok(())
             }
             Err(error) => {
@@ -235,6 +250,12 @@ impl OcrService {
             .find(query)
             .cloned()
             .ok_or_else(|| OcrError::UnknownPlan(query.to_string()))?;
+        if let Some(reason) = &plan.unavailable_reason {
+            return Err(OcrError::PlanUnavailable {
+                plan: plan.id.clone(),
+                reason: reason.clone(),
+            });
+        }
 
         let mut state = self.lock_state();
         if state.active_downloads.contains_key(&plan.id) {
@@ -342,13 +363,17 @@ impl OcrService {
         for item in listings {
             let marker = if item.current { "*" } else { " " };
             let languages = item.plan.languages.join(",");
+            let status_label = match &item.plan.unavailable_reason {
+                Some(reason) => format!("not available ({reason})"),
+                None => item.status.label(),
+            };
             out.push_str(&format!(
                 "{marker} {} — {} [{}] {} — {}\n",
                 item.plan.id,
                 item.plan.name,
                 languages,
                 format_size(item.plan.total_size_bytes()),
-                item.status.label()
+                status_label
             ));
             if let Some(error) = item.last_error {
                 out.push_str(&format!("    last error: {error}\n"));
@@ -436,6 +461,83 @@ impl OcrService {
         });
     }
 
+    fn lock_backends(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<PpOcrBackend>>> {
+        self.inner
+            .backends
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Run OCR for the current scheme on one region. The caller should invoke
+    /// this from a background thread; the loaded backend is cached per scheme.
+    pub fn recognize_current_region(
+        &self,
+        region: &OcrImageRegion<'_>,
+    ) -> Result<OcrRecognition, OcrError> {
+        let start = std::time::Instant::now();
+        let (enabled, current_plan) = {
+            let state = self.lock_state();
+            (state.settings.enabled, state.settings.current_plan.clone())
+        };
+        if !enabled {
+            return Err(OcrError::Disabled);
+        }
+        let plan_id = current_plan.ok_or_else(|| {
+            OcrError::ModelNotReady(
+                "no OCR scheme selected; run /ocr use pp-ocrv6-tiny".to_string(),
+            )
+        })?;
+        let plan = self
+            .inner
+            .registry
+            .find_by_id(&plan_id)
+            .cloned()
+            .ok_or_else(|| {
+                OcrError::ModelNotReady(format!(
+                    "selected OCR scheme '{plan_id}' is not in the registry"
+                ))
+            })?;
+        if let Some(reason) = &plan.unavailable_reason {
+            return Err(OcrError::PlanUnavailable {
+                plan: plan.id.clone(),
+                reason: reason.clone(),
+            });
+        }
+        self.note_probe();
+        let status = determine_plan_status(&self.inner.paths.models_root, &plan);
+        if !status.is_ready() {
+            return Err(OcrError::ModelNotReady(format!(
+                "OCR scheme '{}' is {}; run /ocr use {} to download and verify it",
+                plan.id,
+                status.label(),
+                plan.id
+            )));
+        }
+
+        let backend = self.backend_for_plan(&plan)?;
+        let spans = backend.recognize(region)?;
+        Ok(OcrRecognition {
+            spans,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn backend_for_plan(&self, plan: &OcrPlan) -> Result<Arc<PpOcrBackend>, OcrError> {
+        if let Some(existing) = self.lock_backends().get(&plan.id).cloned() {
+            return Ok(existing);
+        }
+        let loaded = Arc::new(PpOcrBackend::load(
+            plan,
+            &self.inner.paths.models_root,
+            DEFAULT_OCR_CONFIDENCE_THRESHOLD,
+        )?);
+        let mut cache = self.lock_backends();
+        Ok(cache
+            .entry(plan.id.clone())
+            .or_insert_with(|| loaded)
+            .clone())
+    }
+
     fn note_probe(&self) {
         #[cfg(test)]
         self.inner
@@ -516,6 +618,7 @@ mod tests {
                 sha256,
                 size_bytes: content.len() as u64,
             }],
+            unavailable_reason: None,
         }
     }
 
@@ -552,9 +655,62 @@ mod tests {
             service.run_command(OcrCommand::List),
             Err(OcrError::Disabled)
         ));
+        let region = crate::ocr::OcrImageRegion {
+            width: 1,
+            height: 1,
+            rgba: &[255, 255, 255, 255],
+        };
+        assert!(matches!(
+            service.recognize_current_region(&region),
+            Err(OcrError::Disabled)
+        ));
         assert_eq!(service.probe_count(), 0, "disabled paths must not probe");
         assert!(!paths.models_root.exists());
         assert!(!paths.config_file.exists());
+    }
+
+    #[test]
+    fn enabled_without_selected_or_ready_scheme_reports_model_not_ready() {
+        let dir = TempDir::new("not-ready");
+        let paths = test_paths(&dir.path);
+        let service = OcrService::with_builtin_registry(paths.clone());
+        service.set_enabled(true).expect("enable OCR");
+        let region = crate::ocr::OcrImageRegion {
+            width: 1,
+            height: 1,
+            rgba: &[255, 255, 255, 255],
+        };
+        let error = service.recognize_current_region(&region).unwrap_err();
+        assert!(matches!(error, OcrError::ModelNotReady(_)));
+        assert!(error.to_string().contains("no OCR scheme selected"));
+
+        let files = ["det.onnx", "rec.onnx", "dict.yml"]
+            .into_iter()
+            .map(|file_name| OcrModelFile {
+                file_name: file_name.to_string(),
+                url: "file:///unused".to_string(),
+                sha256: "0".repeat(64),
+                size_bytes: 8,
+            })
+            .collect();
+        let plan = OcrPlan {
+            id: "bad-onnx".to_string(),
+            name: "Bad ONNX".to_string(),
+            languages: vec!["en".to_string()],
+            files,
+            unavailable_reason: None,
+        };
+        make_ready_plan(&paths.models_root, &plan);
+        let registry = OcrRegistry::from_plans(vec![plan]).unwrap();
+        let service = OcrService::new(paths, registry);
+        service
+            .use_plan("bad-onnx")
+            .expect("ready plan should be selectable");
+        // Placeholder model content is not a valid ONNX model: the backend
+        // must report a clear error rather than panic.
+        let error = service.recognize_current_region(&region).unwrap_err();
+        assert!(matches!(error, OcrError::Backend(_)));
+        assert!(error.to_string().contains("no input/output nodes"));
     }
 
     #[test]
@@ -573,8 +729,17 @@ mod tests {
         assert!(listing.contains("PP-OCRv6 Tiny (Chinese + English)"));
         assert!(listing.contains("pp-ocrv5-multilingual"));
         assert!(listing.contains("PP-OCRv5 Standard Multilingual"));
-        assert_eq!(listing.matches("not downloaded").count(), 2);
+        assert!(listing.contains("not downloaded"));
+        assert!(listing.contains("not available"));
         assert!(listing.contains("Current scheme: none"));
+
+        // The placeholder scheme is rejected instead of trying to download.
+        let error = service
+            .run_command(OcrCommand::Use {
+                plan: "pp-ocrv5-multilingual".to_string(),
+            })
+            .unwrap_err();
+        assert!(matches!(error, OcrError::PlanUnavailable { .. }));
 
         let off = service.run_command(OcrCommand::Off).expect("disable OCR");
         assert!(off.contains("OCR disabled"));

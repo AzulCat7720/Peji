@@ -37,6 +37,11 @@ pub enum OcrError {
         actual: u64,
     },
     AlreadyDownloading(String),
+    PlanUnavailable {
+        plan: String,
+        reason: String,
+    },
+    ModelNotReady(String),
 }
 
 impl fmt::Display for OcrError {
@@ -82,6 +87,10 @@ impl fmt::Display for OcrError {
             Self::AlreadyDownloading(plan) => {
                 write!(f, "OCR scheme '{plan}' is already downloading")
             }
+            Self::PlanUnavailable { plan, reason } => {
+                write!(f, "OCR scheme '{plan}' is not available: {reason}")
+            }
+            Self::ModelNotReady(message) => write!(f, "OCR model is not ready: {message}"),
         }
     }
 }
@@ -142,6 +151,18 @@ pub trait OcrBackend: Send + Sync {
 
     /// Run OCR on one region and return region-local text spans.
     fn recognize(&self, region: &OcrImageRegion<'_>) -> Result<Vec<TextSpan>, OcrError>;
+}
+
+/// Drop empty spans and spans below the confidence threshold.
+pub fn filter_spans_by_confidence(spans: Vec<TextSpan>, min_confidence: f32) -> Vec<TextSpan> {
+    spans
+        .into_iter()
+        .filter(|span| {
+            !span.text.trim().is_empty()
+                && span.confidence.is_finite()
+                && span.confidence >= min_confidence
+        })
+        .collect()
 }
 
 /// Deterministic fake backend used by tests and skeleton integration until a
@@ -250,5 +271,36 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn confidence_filter_drops_low_confidence_and_empty_spans() {
+        let low = TextSpan {
+            text: "low".to_string(),
+            bbox: DocRect::new(0.0, 0.0, 10.0, 10.0),
+            polygon: Vec::new(),
+            matrix: Affine2D::identity(),
+            direction: TextDirection::Ltr,
+            confidence: 0.49,
+        };
+        let high = TextSpan {
+            text: "high".to_string(),
+            bbox: DocRect::new(0.0, 0.0, 10.0, 10.0),
+            polygon: Vec::new(),
+            matrix: Affine2D::identity(),
+            direction: TextDirection::Ltr,
+            confidence: 0.75,
+        };
+        let empty = TextSpan {
+            text: "   ".to_string(),
+            bbox: DocRect::new(0.0, 0.0, 10.0, 10.0),
+            polygon: Vec::new(),
+            matrix: Affine2D::identity(),
+            direction: TextDirection::Ltr,
+            confidence: 1.0,
+        };
+        let kept = filter_spans_by_confidence(vec![low, high, empty], 0.5);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, "high");
     }
 }

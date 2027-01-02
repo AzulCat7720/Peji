@@ -16,10 +16,12 @@ pub use command::{
     parse_ocr_command,
 };
 pub use ocr::{
-    FakeOcrBackend, OcrBackend, OcrDownloadProgress, OcrError, OcrImageRegion, OcrModelFile,
-    OcrPaths, OcrPlan, OcrPlanListing, OcrPlanStatus, OcrRegistry, OcrService, OcrSettings,
-    OcrUseOutcome, builtin_ocr_plans, determine_plan_status, download_and_install_plan,
-    plan_directory,
+    CroppedOcrRegion, DEFAULT_OCR_CONFIDENCE_THRESHOLD, FakeOcrBackend, OcrBackend,
+    OcrDownloadProgress, OcrError, OcrImageRegion, OcrModelFile, OcrPaths, OcrPlan,
+    OcrPlanListing, OcrPlanStatus, OcrRecognition, OcrRegistry, OcrService, OcrSettings,
+    OcrUseOutcome, PpOcrBackend, builtin_ocr_plans, crop_doc_region, determine_plan_status,
+    download_and_install_plan, filter_spans_by_confidence, map_region_spans_to_doc_space,
+    parse_character_dict, plan_directory,
 };
 pub use page::PageCursor;
 pub use pdf_text::{

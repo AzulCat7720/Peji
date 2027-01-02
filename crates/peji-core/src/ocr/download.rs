@@ -307,6 +307,7 @@ mod tests {
                 sha256,
                 size_bytes: content.len() as u64,
             }],
+            unavailable_reason: None,
         }
     }
 

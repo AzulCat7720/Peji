@@ -15,3 +15,7 @@ toml = "0.8"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 # Streaming SHA-256 verification for downloaded model files.
 sha2 = "0.10"
+# Pure-Rust ONNX inference runtime for PP-OCRv6 detection + recognition.
+# `onnx_format` loads official PaddlePaddle `.onnx` models directly without
+# ONNX Runtime or any C++ dynamic library.
+rten = { version = "0.28", default-features = false, features = ["onnx_format"] }

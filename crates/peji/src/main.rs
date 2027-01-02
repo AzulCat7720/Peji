@@ -1,5 +1,6 @@
 mod fonts;
 mod image_source;
+mod ocr_worker;
 mod pdf_source;
 mod platform;
 mod render_plan;
@@ -19,9 +20,10 @@ use pdf_source::{
     INITIAL_PDF_SCALE, PdfSource, extract_pdf_page_text, is_pdf_path, load_pdf_document,
     render_pdf_page,
 };
+use ocr_worker::{OcrJobResult, OcrWorker};
 use peji_core::{
-    CommandBarCommand, OcrCommand, OcrService, PageCursor, Playlist, TextSelection, Viewport,
-    parse_command_bar, view_to_doc,
+    CommandBarCommand, OcrCommand, OcrError, OcrService, PageCursor, Playlist, TextSelection,
+    Viewport, crop_doc_region, parse_command_bar, view_to_doc,
 };
 use render_plan::plan_render;
 use svg_source::{
@@ -90,6 +92,8 @@ struct StatusMessage {
 
 struct LoadedImage {
     texture: egui::TextureHandle,
+    /// CPU pixels backing the current texture, used to crop OCR selections.
+    pixels: Arc<DecodedImage>,
     /// Logical document size in `DocSpace`.
     size: DocSize,
     /// Pixel dimensions of the texture currently uploaded to the GPU.
@@ -99,6 +103,9 @@ struct LoadedImage {
     svg: Option<Arc<SvgDocument>>,
     /// Present for PDF documents so pages can be re-rendered on zoom/page change.
     pdf: Option<Arc<PdfSource>>,
+    /// Whether this page/document has a native vector text layer (as opposed
+    /// to OCR spans injected into `TextSelection`).
+    native_text_layer: bool,
     /// Friendly notice such as a pixel-limit warning.
     notice: Option<String>,
 }
@@ -288,7 +295,10 @@ struct PejiApp {
     rerender_due: Option<Instant>,
     text_selection: TextSelection,
     selection_drag_anchor: Option<DocPoint>,
+    ocr_drag_rect: Option<DocRect>,
     ocr: Option<OcrService>,
+    ocr_worker: OcrWorker,
+    pending_ocr_request: Option<u64>,
     pending_ocr_commands: Vec<OcrCommand>,
     status: Option<StatusMessage>,
 }
@@ -325,7 +335,10 @@ impl PejiApp {
             rerender_due: None,
             text_selection: TextSelection::new(),
             selection_drag_anchor: None,
+            ocr_drag_rect: None,
             ocr,
+            ocr_worker: OcrWorker::new(),
+            pending_ocr_request: None,
             pending_ocr_commands: Vec::new(),
             status: None,
         }
@@ -360,6 +373,88 @@ impl PejiApp {
         }
     }
 
+    fn poll_ocr_worker(&mut self, ctx: &egui::Context) {
+        for result in self.ocr_worker.drain() {
+            if self.pending_ocr_request != Some(result.id) {
+                continue;
+            }
+            self.pending_ocr_request = None;
+            self.apply_ocr_result(result, ctx);
+        }
+    }
+
+    fn apply_ocr_result(&mut self, result: OcrJobResult, ctx: &egui::Context) {
+        match result.outcome {
+            Ok(success) => {
+                if success.spans.is_empty() {
+                    self.text_selection.set_spans(Vec::new());
+                    self.set_status("No text recognized in the selected region.", ctx);
+                    return;
+                }
+                let line_count = success.spans.len();
+                self.text_selection.set_spans(success.spans);
+                let rect = result.selection_rect;
+                self.text_selection.select_box(
+                    DocPoint::new(rect.x, rect.y),
+                    DocPoint::new(rect.x + rect.width, rect.y + rect.height),
+                );
+                self.set_status(
+                    format!("OCR: recognized {line_count} line(s) in {:.0} ms", success.elapsed_ms),
+                    ctx,
+                );
+            }
+            Err(error) => {
+                self.text_selection.clear();
+                let message = match error {
+                    OcrError::Disabled => {
+                        "OCR is disabled; run /ocr on to enable text selection.".to_string()
+                    }
+                    other => other.to_string(),
+                };
+                self.set_status(message, ctx);
+            }
+        }
+    }
+
+    fn start_ocr_request(&mut self, selection: DocRect, ctx: &egui::Context) {
+        let Some(service) = self.ocr.clone() else {
+            self.set_status(
+                "OCR is unavailable: config directory not found on this platform",
+                ctx,
+            );
+            return;
+        };
+        let Some(image) = self.image.as_ref() else {
+            return;
+        };
+        let crop = match crop_doc_region(
+            &image.pixels.rgba,
+            image.pixel_width,
+            image.pixel_height,
+            image.size,
+            selection,
+        ) {
+            Ok(Some(crop)) => crop,
+            Ok(None) => {
+                self.text_selection.clear();
+                return;
+            }
+            Err(error) => {
+                self.set_status(error.to_string(), ctx);
+                return;
+            }
+        };
+        self.text_selection.clear();
+        self.pending_ocr_request = None;
+        let id = self.ocr_worker.request(service, crop, ctx);
+        self.pending_ocr_request = Some(id);
+        self.set_status_with_duration(
+            "OCR: recognizing selected region...",
+            ctx,
+            Duration::from_secs(60),
+        );
+    }
+
     fn accept_document_result(&mut self, result: LoadResult, ctx: &egui::Context) {
         match result.outcome {
             Ok(JobOutcome::Document {
@@ -374,20 +469,28 @@ impl PejiApp {
                     .as_ref()
                     .and_then(|source| PageCursor::new(source.page_count()));
                 let color_image = to_color_image(&image);
+                let pixel_width = image.width;
+                let pixel_height = image.height;
+                let pixels = Arc::new(image);
+                let native_text_layer = !text_spans.is_empty();
                 let name = format!("peji-image-{}-{}", result.id, result.path.to_string_lossy());
                 let texture = ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR);
                 self.image = Some(LoadedImage {
                     texture,
+                    pixels,
                     size,
-                    pixel_width: image.width,
-                    pixel_height: image.height,
+                    pixel_width,
+                    pixel_height,
                     svg,
                     pdf,
+                    native_text_layer,
                     notice,
                 });
                 self.pdf_page = page_cursor;
                 self.text_selection.set_spans(text_spans);
                 self.selection_drag_anchor = None;
+                self.ocr_drag_rect = None;
+                self.pending_ocr_request = None;
                 self.status = None;
                 self.viewport = None;
                 self.error = None;
@@ -404,6 +507,8 @@ impl PejiApp {
                 self.pdf_page = None;
                 self.text_selection.set_spans(Vec::new());
                 self.selection_drag_anchor = None;
+                self.ocr_drag_rect = None;
+                self.pending_ocr_request = None;
                 self.status = None;
                 self.pending_rerender_id = None;
                 self.page_change_pending = false;
@@ -429,21 +534,30 @@ impl PejiApp {
                     .filter(|loaded| loaded.svg.is_some() || loaded.pdf.is_some())
                 {
                     let color_image = to_color_image(&image);
+                    let pixel_width = image.width;
+                    let pixel_height = image.height;
                     let name = format!(
                         "peji-render-{}-{}x{}",
                         result.id, image.width, image.height
                     );
                     let texture = ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR);
                     loaded.texture = texture;
+                    loaded.pixels = Arc::new(image);
                     loaded.size = size;
-                    loaded.pixel_width = image.width;
-                    loaded.pixel_height = image.height;
+                    loaded.pixel_width = pixel_width;
+                    loaded.pixel_height = pixel_height;
                     loaded.notice = notice;
                     reset = reset_viewport;
                 }
                 if let Some(spans) = text_spans {
+                    let has_native_text = !spans.is_empty();
+                    if let Some(loaded) = self.image.as_mut() {
+                        loaded.native_text_layer = has_native_text;
+                    }
                     self.text_selection.set_spans(spans);
                     self.selection_drag_anchor = None;
+                    self.ocr_drag_rect = None;
+                    self.pending_ocr_request = None;
                     self.status = None;
                 }
                 self.page_change_pending = false;
@@ -479,6 +593,8 @@ impl PejiApp {
         self.rerender_due = None;
         self.text_selection.clear();
         self.selection_drag_anchor = None;
+        self.ocr_drag_rect = None;
+        self.pending_ocr_request = None;
         self.status = None;
         if let Some(path) = self.playlist.current_path().map(Path::to_path_buf) {
             self.pending_document_id = Some(self.loader.request_document(path, ctx));
@@ -591,6 +707,8 @@ impl PejiApp {
         self.rerender_due = None;
         self.text_selection.clear();
         self.selection_drag_anchor = None;
+        self.ocr_drag_rect = None;
+        self.pending_ocr_request = None;
         self.status = None;
     }
 
@@ -661,6 +779,8 @@ impl PejiApp {
             Command::ClearSelection => {
                 self.text_selection.clear();
                 self.selection_drag_anchor = None;
+                self.ocr_drag_rect = None;
+                self.pending_ocr_request = None;
                 self.status = None;
             }
             Command::SelectText { anchor, cursor } => {
@@ -681,10 +801,25 @@ impl PejiApp {
 
     fn apply_ocr_command(&mut self, command: OcrCommand, ctx: &egui::Context) {
         let is_list = matches!(command, OcrCommand::List);
+        let is_off = matches!(command, OcrCommand::Off);
+        let invalidates_pending = !is_list;
         let result = match &self.ocr {
             Some(service) => service.run_command(command).map_err(|error| error.to_string()),
             None => Err("OCR config directory is unavailable on this platform".to_string()),
         };
+        if invalidates_pending {
+            self.pending_ocr_request = None;
+            self.ocr_drag_rect = None;
+        }
+        if is_off && result.is_ok() {
+            let clear_ocr_spans = self
+                .image
+                .as_ref()
+                .is_some_and(|image| !image.native_text_layer && image.svg.is_none());
+            if clear_ocr_spans {
+                self.text_selection.set_spans(Vec::new());
+            }
+        }
         match result {
             Ok(message) => {
                 if is_list {
@@ -808,6 +943,7 @@ impl PejiApp {
             );
             let image_size = self.image.as_ref().map(|image| image.size);
             let mut selection_finished = false;
+            let mut pending_ocr_selection: Option<DocRect> = None;
 
             if let Some(size) = image_size
                 && valid_view
@@ -818,10 +954,26 @@ impl PejiApp {
                     viewport
                 });
                 let doc_to_view = viewport.output(size, view_size).doc_to_view;
-                let text_selectable = self
+                let ocr_enabled = self.ocr.as_ref().is_some_and(|service| service.enabled());
+                let (is_svg, is_pdf, has_native_text) = self
                     .image
                     .as_ref()
-                    .is_some_and(|image| image.pdf.is_some() || image.svg.is_some());
+                    .map(|image| {
+                        (
+                            image.svg.is_some(),
+                            image.pdf.is_some(),
+                            image.native_text_layer,
+                        )
+                    })
+                    .unwrap_or((false, false, false));
+                // SVG and PDF pages with a native text layer always prefer
+                // native vector selection. OCR only handles raster images and
+                // scanned PDF pages without a text layer.
+                let native_selection = is_svg || (is_pdf && has_native_text);
+                let ocr_eligible = !is_svg && (!is_pdf || !has_native_text);
+                let ocr_box_mode = ocr_eligible && ocr_enabled;
+                let scanned_pdf_hint_mode = is_pdf && !has_native_text && !ocr_enabled;
+                let selection_mode = native_selection || ocr_box_mode || scanned_pdf_hint_mode;
 
                 let response = ui.interact(
                     view_rect,
@@ -843,7 +995,7 @@ impl PejiApp {
                     }
                 }
 
-                if text_selectable {
+                if selection_mode {
                     if response.drag_started_by(egui::PointerButton::Primary) {
                         let start = ui
                             .input(|input| input.pointer.press_origin())
@@ -853,10 +1005,18 @@ impl PejiApp {
                                 pointer_to_doc(view_rect, doc_to_view, start)
                         {
                             self.selection_drag_anchor = Some(doc_point);
-                            self.pending_commands.push(Command::SelectText {
-                                anchor: doc_point,
-                                cursor: doc_point,
-                            });
+                            if ocr_box_mode {
+                                self.ocr_drag_rect = Some(DocRect::new(
+                                    doc_point.x, doc_point.y, 0.0, 0.0,
+                                ));
+                                self.pending_ocr_request = None;
+                                self.text_selection.clear();
+                            } else {
+                                self.pending_commands.push(Command::SelectText {
+                                    anchor: doc_point,
+                                    cursor: doc_point,
+                                });
+                            }
                         }
                     }
 
@@ -865,23 +1025,36 @@ impl PejiApp {
                         && let Some(pointer) = response.interact_pointer_pos()
                         && let Some(cursor) = pointer_to_doc(view_rect, doc_to_view, pointer)
                     {
-                        self.pending_commands.push(Command::SelectText { anchor, cursor });
+                        if ocr_box_mode {
+                            self.ocr_drag_rect = Some(normalized_doc_rect(anchor, cursor));
+                        } else {
+                            self.pending_commands
+                                .push(Command::SelectText { anchor, cursor });
+                        }
                     }
 
                     if response.drag_stopped_by(egui::PointerButton::Primary) {
-                        if let Some(anchor) = self.selection_drag_anchor.take() {
-                            let pointer = response.interact_pointer_pos().or_else(|| {
-                                ui.input(|input| input.pointer.interact_pos())
-                            });
-                            if let Some(pointer) = pointer
-                                && let Some(cursor) =
-                                    pointer_to_doc(view_rect, doc_to_view, pointer)
-                            {
+                        let anchor = self.selection_drag_anchor.take();
+                        let pointer = response.interact_pointer_pos().or_else(|| {
+                            ui.input(|input| input.pointer.interact_pos())
+                        });
+                        let cursor = pointer
+                            .and_then(|pointer| pointer_to_doc(view_rect, doc_to_view, pointer));
+                        if ocr_box_mode {
+                            self.ocr_drag_rect = None;
+                            if let (Some(anchor), Some(cursor)) = (anchor, cursor) {
+                                let rect = normalized_doc_rect(anchor, cursor);
+                                if rect.width > 0.0 && rect.height > 0.0 {
+                                    pending_ocr_selection = Some(rect);
+                                }
+                            }
+                        } else {
+                            if let (Some(anchor), Some(cursor)) = (anchor, cursor) {
                                 self.pending_commands
                                     .push(Command::SelectText { anchor, cursor });
                             }
+                            selection_finished = true;
                         }
-                        selection_finished = true;
                     }
                 } else if response.dragged_by(egui::PointerButton::Primary) {
                     let delta = response.drag_delta();
@@ -937,11 +1110,18 @@ impl PejiApp {
             for command in ocr_commands {
                 self.apply_ocr_command(command, ui.ctx());
             }
+            if let Some(rect) = pending_ocr_selection {
+                self.start_ocr_request(rect, ui.ctx());
+            }
 
+            let ocr_enabled = self.ocr.as_ref().is_some_and(|service| service.enabled());
             if selection_finished
                 && self.text_selection.selected_count() == 0
                 && !self.text_selection.has_text_layer()
-                && let Some(hint) = self.image.as_ref().and_then(empty_selection_hint)
+                && let Some(hint) = self
+                    .image
+                    .as_ref()
+                    .and_then(|image| empty_selection_hint(image, ocr_enabled))
             {
                 self.set_status(hint, ui.ctx());
             }
@@ -972,16 +1152,12 @@ impl PejiApp {
                         output.doc_to_view,
                         output.draw_rect,
                     );
-                    if image.pdf.is_some() || image.svg.is_some() {
-                        let boxes = self.text_selection.selected_boxes();
-                        if !boxes.is_empty() {
-                            draw_selection_overlay(
-                                ui,
-                                view_rect.min,
-                                output.doc_to_view,
-                                &boxes,
-                            );
-                        }
+                    let boxes = self.text_selection.selected_boxes();
+                    if !boxes.is_empty() {
+                        draw_selection_overlay(ui, view_rect.min, output.doc_to_view, &boxes);
+                    }
+                    if let Some(rect) = self.ocr_drag_rect {
+                        draw_drag_box(ui, view_rect.min, output.doc_to_view, rect);
                     }
                 }
             } else if let Some(message) = &self.error {
@@ -1087,6 +1263,7 @@ impl eframe::App for PejiApp {
             self.status = None;
         }
         self.poll_loader(&ctx);
+        self.poll_ocr_worker(&ctx);
 
         self.handle_command_bar_input(ui);
         if self.command_bar.open {
@@ -1102,13 +1279,16 @@ impl eframe::App for PejiApp {
 }
 
 /// Status hint shown after an empty drag selection on a document that offers
-/// text selection. SVG graphics-only files get a different message from
-/// scanned PDFs so users know OCR is not the missing piece.
-fn empty_selection_hint(image: &LoadedImage) -> Option<&'static str> {
+/// text selection. SVG graphics-only files, scanned PDFs with OCR off, and
+/// missing OCR schemes each get a distinct message.
+fn empty_selection_hint(image: &LoadedImage, ocr_enabled: bool) -> Option<&'static str> {
     if image.pdf.is_some() {
-        return Some(
-            "No selectable text on this page (scanned PDF?); OCR support is planned.",
-        );
+        if ocr_enabled {
+            return Some(
+                "No selectable text on this page (scanned PDF?); select a region to run OCR.",
+            );
+        }
+        return Some("OCR is disabled; run /ocr on to recognize text on scanned PDFs.");
     }
     let svg = image.svg.as_ref()?;
     if !svg.has_text_nodes() {
@@ -1118,6 +1298,46 @@ fn empty_selection_hint(image: &LoadedImage) -> Option<&'static str> {
     } else {
         Some("No selectable text found in this SVG.")
     }
+}
+
+fn normalized_doc_rect(anchor: DocPoint, cursor: DocPoint) -> DocRect {
+    let x0 = anchor.x.min(cursor.x);
+    let y0 = anchor.y.min(cursor.y);
+    DocRect::new(
+        x0,
+        y0,
+        (anchor.x - cursor.x).abs(),
+        (anchor.y - cursor.y).abs(),
+    )
+}
+
+fn draw_drag_box(
+    ui: &egui::Ui,
+    origin: egui::Pos2,
+    doc_to_view: DocToViewMatrix,
+    rect: DocRect,
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return;
+    }
+    let corners = [
+        DocPoint::new(rect.x, rect.y),
+        DocPoint::new(rect.x + rect.width, rect.y),
+        DocPoint::new(rect.x + rect.width, rect.y + rect.height),
+        DocPoint::new(rect.x, rect.y + rect.height),
+    ];
+    let points: Vec<egui::Pos2> = corners
+        .into_iter()
+        .map(|corner| {
+            let view_point = doc_to_view.doc_to_view(corner);
+            origin + egui::vec2(view_point.x as f32, view_point.y as f32)
+        })
+        .collect();
+    ui.painter().add(egui::Shape::convex_polygon(
+        points,
+        egui::Color32::from_rgba_unmultiplied(64, 132, 244, 32),
+        egui::Stroke::new(1.5, egui::Color32::from_rgb(64, 132, 244)),
+    ));
 }
 
 fn pointer_to_doc(
