@@ -3,9 +3,11 @@
 //! This crate owns viewport state, directory playlist state and command-bar
 //! parsing. It has no dependency on egui/eframe or any other GUI library.
 
+mod appearance;
 mod command;
 mod command_bar;
 mod config;
+mod input;
 mod metadata;
 mod metadata_edit;
 mod metadata_writeback;
@@ -16,6 +18,9 @@ mod playlist;
 mod text_selection;
 mod viewport;
 
+pub use appearance::{
+    DEFAULT_THEME_COLOR, EdgeReveal, ThemeColor, ThemeMode, ToolbarMode, parse_hex_color,
+};
 pub use command::{
     CommandBarCommand, CommandParseError, ConfigCommand, HelpCommand, MetaCommand,
     NavigationCommand, OcrCommand, parse_command, parse_command_bar, parse_config_command,
@@ -32,8 +37,9 @@ pub use config::{
     ResolvedKeybindings, default_bindings, keybinding_conflict, load_config,
     parse_command_bar_with_aliases, remove_alias, render_default_config_toml, reset_all_keybindings,
     reset_keybinding, save_alias, set_history_limit, set_keybinding, set_metadata_backup,
-    write_default_config,
+    set_theme_color, set_theme_mode, set_toolbar_mode, write_default_config,
 };
+pub use input::ModifierTapTracker;
 pub use metadata::{
     ExifInfo, FileBasicInfo, FileMetadata, GpsInfo, IptcInfo, MAX_METADATA_BLOCK_BYTES,
     MetadataError, MetadataField, MetadataSection, MetadataSource, XmpInfo, XmpSources,

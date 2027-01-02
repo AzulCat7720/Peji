@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use core_types::Command;
 use serde::{Deserialize, Serialize};
 
+use crate::appearance::{ThemeColor, ThemeMode, ToolbarMode};
 use crate::metadata_writeback::WritebackSettings;
 use crate::ocr::OcrSettings;
 
@@ -36,6 +37,7 @@ use crate::ocr::OcrSettings;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeyCode {
     Char(char),
+    Alt,
     Enter,
     Escape,
     Tab,
@@ -72,6 +74,7 @@ impl KeyCode {
             Self::Char('-') => "Minus".to_string(),
             Self::Char(',') => "Comma".to_string(),
             Self::Char(c) => c.to_string(),
+            Self::Alt => "Alt".to_string(),
             Self::Enter => "Enter".to_string(),
             Self::Escape => "Escape".to_string(),
             Self::Tab => "Tab".to_string(),
@@ -207,6 +210,7 @@ fn parse_key(token: &str) -> Result<KeyCode, String> {
     }
     let lower = token.to_ascii_lowercase();
     let named = match lower.as_str() {
+        "alt" => Some(KeyCode::Alt),
         "enter" | "return" => Some(KeyCode::Enter),
         "escape" | "esc" => Some(KeyCode::Escape),
         "tab" => Some(KeyCode::Tab),
@@ -278,11 +282,12 @@ pub enum Action {
     Rotate,
     ClearSelection,
     Settings,
+    ToggleToolbar,
     Quit,
 }
 
 impl Action {
-    pub const ALL: [Action; 12] = [
+    pub const ALL: [Action; 13] = [
         Action::NextFile,
         Action::PrevFile,
         Action::CommandBar,
@@ -294,6 +299,7 @@ impl Action {
         Action::Rotate,
         Action::ClearSelection,
         Action::Settings,
+        Action::ToggleToolbar,
         Action::Quit,
     ];
 
@@ -310,6 +316,7 @@ impl Action {
             Self::Rotate => "rotate",
             Self::ClearSelection => "clear_selection",
             Self::Settings => "settings",
+            Self::ToggleToolbar => "toggle_toolbar",
             Self::Quit => "quit",
         }
     }
@@ -327,6 +334,7 @@ impl Action {
             "rotate" | "rot" => Some(Self::Rotate),
             "clear_selection" => Some(Self::ClearSelection),
             "settings" => Some(Self::Settings),
+            "toggle_toolbar" | "toggle_toolbar_mode" => Some(Self::ToggleToolbar),
             "quit" => Some(Self::Quit),
             _ => None,
         }
@@ -345,7 +353,11 @@ impl Action {
             Self::Rotate => Some(Command::Rotate { degrees: 90.0 }),
             Self::ClearSelection => Some(Command::ClearSelection),
             Self::Quit => Some(Command::Quit),
-            Self::CommandBar | Self::ZoomIn | Self::ZoomOut | Self::Settings => None,
+            Self::CommandBar
+            | Self::ZoomIn
+            | Self::ZoomOut
+            | Self::Settings
+            | Self::ToggleToolbar => None,
         }
     }
 }
@@ -382,12 +394,21 @@ pub const MAX_HISTORY_LIMIT: usize = 5000;
 pub struct GeneralSettings {
     /// Maximum number of persisted command-bar history entries.
     pub history_limit: usize,
+    /// Persisted interface mode: `minimal` (default) or `toolbar`.
+    pub toolbar_mode: ToolbarMode,
+    /// Persisted theme preference: `dark` (default), `light` or `system`.
+    pub theme_mode: ThemeMode,
+    /// Accent color as `#RRGGBB`.
+    pub theme_color: ThemeColor,
 }
 
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
             history_limit: DEFAULT_HISTORY_LIMIT,
+            toolbar_mode: ToolbarMode::Minimal,
+            theme_mode: ThemeMode::Dark,
+            theme_color: ThemeColor::DEFAULT,
         }
     }
 }
@@ -412,6 +433,7 @@ pub fn default_bindings() -> BTreeMap<Action, Vec<KeyBinding>> {
     map.insert(Action::Rotate, vec![parse("R")]);
     map.insert(Action::ClearSelection, vec![parse("Escape")]);
     map.insert(Action::Settings, vec![parse("Ctrl+Comma")]);
+    map.insert(Action::ToggleToolbar, vec![parse("Alt")]);
     map.insert(Action::Quit, Vec::new());
     map
 }
@@ -659,6 +681,33 @@ impl LoadedConfig {
             "history_limit = {} ({})\n",
             self.general.history_limit,
             if self.general.history_limit == default_general.history_limit {
+                "default"
+            } else {
+                "user"
+            }
+        ));
+        out.push_str(&format!(
+            "toolbar_mode = \"{}\" ({})\n",
+            self.general.toolbar_mode,
+            if self.general.toolbar_mode == default_general.toolbar_mode {
+                "default"
+            } else {
+                "user"
+            }
+        ));
+        out.push_str(&format!(
+            "theme_mode = \"{}\" ({})\n",
+            self.general.theme_mode,
+            if self.general.theme_mode == default_general.theme_mode {
+                "default"
+            } else {
+                "user"
+            }
+        ));
+        out.push_str(&format!(
+            "theme_color = \"{}\" ({})\n",
+            self.general.theme_color.to_hex(),
+            if self.general.theme_color == default_general.theme_color {
                 "default"
             } else {
                 "user"
@@ -1217,13 +1266,20 @@ pub fn render_default_config_toml() -> String {
     };
 
     format!(
-        r#"# Peji user configuration
+        r##"# Peji user configuration
 # Only items present in this file override the built-in defaults.
 # After editing, run /reload inside Peji to apply the changes.
 
 [general]
 # Maximum number of persisted command-bar history entries.
 history_limit = 500
+# Interface mode: "minimal" (default) or "toolbar".
+# Toggle at runtime with the toggle_toolbar action (default Alt, tap only).
+toolbar_mode = "minimal"
+# Theme preference: "dark" (default), "light" or "system".
+theme_mode = "dark"
+# Accent color in #RRGGBB hex.
+theme_color = "#2096A5"
 
 [keybindings]
 # Action names map to a key binding string or an array of binding strings.
@@ -1234,6 +1290,7 @@ next_file = {next_file}
 prev_file = {prev_file}
 command_bar = {command_bar}
 settings = {settings}
+toggle_toolbar = {toggle_toolbar}
 copy = {copy}
 zoom_in = {zoom_in}
 zoom_out = {zoom_out}
@@ -1254,11 +1311,12 @@ installed_plans = []
 
 [metadata]
 backup = true
-"#,
+"##,
         next_file = fmt_action(Action::NextFile),
         prev_file = fmt_action(Action::PrevFile),
         command_bar = fmt_action(Action::CommandBar),
         settings = fmt_action(Action::Settings),
+        toggle_toolbar = fmt_action(Action::ToggleToolbar),
         copy = fmt_action(Action::Copy),
         zoom_in = fmt_action(Action::ZoomIn),
         zoom_out = fmt_action(Action::ZoomOut),
@@ -1564,6 +1622,40 @@ pub fn set_history_limit(path: &Path, limit: usize) -> Result<LoadedConfig, Conf
             general,
             "history_limit",
             toml_edit::Value::from(limit as i64),
+        );
+        Ok(())
+    })?;
+    load_config(path)
+}
+
+/// Update `[general].toolbar_mode` in-place and return the effective config.
+pub fn set_toolbar_mode(path: &Path, mode: ToolbarMode) -> Result<LoadedConfig, ConfigError> {
+    edit_config_document(path, |doc, path| {
+        let general = ensure_table(doc.as_table_mut(), "general", path)?;
+        set_table_value(general, "toolbar_mode", toml_edit::Value::from(mode.as_str()));
+        Ok(())
+    })?;
+    load_config(path)
+}
+
+/// Update `[general].theme_mode` in-place and return the effective config.
+pub fn set_theme_mode(path: &Path, mode: ThemeMode) -> Result<LoadedConfig, ConfigError> {
+    edit_config_document(path, |doc, path| {
+        let general = ensure_table(doc.as_table_mut(), "general", path)?;
+        set_table_value(general, "theme_mode", toml_edit::Value::from(mode.as_str()));
+        Ok(())
+    })?;
+    load_config(path)
+}
+
+/// Update `[general].theme_color` in-place and return the effective config.
+pub fn set_theme_color(path: &Path, color: ThemeColor) -> Result<LoadedConfig, ConfigError> {
+    edit_config_document(path, |doc, path| {
+        let general = ensure_table(doc.as_table_mut(), "general", path)?;
+        set_table_value(
+            general,
+            "theme_color",
+            toml_edit::Value::from(color.to_hex().as_str()),
         );
         Ok(())
     })?;
@@ -2507,6 +2599,107 @@ backup = false
             Some(Action::Settings)
         );
         assert_eq!(loaded.general.history_limit, 500);
+        assert_eq!(loaded.general.toolbar_mode, ToolbarMode::Minimal);
+        assert_eq!(loaded.general.theme_mode, ThemeMode::Dark);
+        assert_eq!(loaded.general.theme_color, ThemeColor::DEFAULT);
+    }
+
+    #[test]
+    fn toggle_toolbar_defaults_to_standalone_alt_and_has_no_command_slot() {
+        let config = LoadedConfig::default();
+        let alt = KeyBinding::parse("Alt").expect("parse standalone Alt");
+        assert_eq!(alt.key, KeyCode::Alt);
+        assert!(!alt.alt && !alt.ctrl && !alt.shift);
+        assert_eq!(alt.to_string(), "Alt");
+        assert_eq!(
+            config.keybindings.action_for(&alt),
+            Some(Action::ToggleToolbar)
+        );
+        assert_eq!(
+            config
+                .keybindings
+                .action_for(&KeyBinding::parse("Alt+C").unwrap()),
+            None
+        );
+        assert_eq!(Action::ToggleToolbar.to_command(), None);
+        // Alt+C remains a distinct chord binding.
+        let chord = KeyBinding::parse("Alt+C").expect("parse Alt+C");
+        assert_eq!(chord.key, KeyCode::Char('C'));
+        assert!(chord.alt);
+        assert_eq!(
+            config.keybindings.action_for(&chord),
+            None
+        );
+    }
+
+    #[test]
+    fn toolbar_mode_theme_and_color_persist_and_recover() {
+        let dir = TempDir::new("appearance-persist");
+        let path = dir.file("# keep appearance comment\n[general]\nhistory_limit = 10\n\n[custom]\nfoo = 1\n");
+
+        let config = set_toolbar_mode(&path, ToolbarMode::Toolbar).expect("set toolbar mode");
+        assert_eq!(config.general.toolbar_mode, ToolbarMode::Toolbar);
+        assert_eq!(config.general.history_limit, 10);
+
+        let config =
+            set_theme_mode(&path, ThemeMode::Light).expect("set theme mode");
+        assert_eq!(config.general.toolbar_mode, ToolbarMode::Toolbar);
+        assert_eq!(config.general.theme_mode, ThemeMode::Light);
+
+        let config = set_theme_color(&path, ThemeColor::new(0x12, 0x34, 0xAB))
+            .expect("set theme color");
+        assert_eq!(config.general.theme_color, ThemeColor::new(0x12, 0x34, 0xAB));
+        assert_eq!(config.general.theme_color.to_hex(), "#1234AB");
+
+        // Simulate a restart: reload from disk without any in-memory state.
+        let recovered = load_config(&path).expect("recover config");
+        assert_eq!(recovered.general.toolbar_mode, ToolbarMode::Toolbar);
+        assert_eq!(recovered.general.theme_mode, ThemeMode::Light);
+        assert_eq!(recovered.general.theme_color, ThemeColor::new(0x12, 0x34, 0xAB));
+        assert_eq!(recovered.general.history_limit, 10);
+
+        let text = std::fs::read_to_string(&path).expect("read config");
+        for needle in [
+            "# keep appearance comment",
+            "toolbar_mode = \"toolbar\"",
+            "theme_mode = \"light\"",
+            "theme_color = \"#1234AB\"",
+            "[custom]",
+            "foo = 1",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+        let show = recovered.show_text(Some(&path));
+        assert!(show.contains("toolbar_mode = \"toolbar\" (user)"), "show:\n{show}");
+        assert!(show.contains("theme_mode = \"light\" (user)"), "show:\n{show}");
+        assert!(show.contains("theme_color = \"#1234AB\" (user)"), "show:\n{show}");
+        assert!(show.contains("history_limit = 10 (user)"), "show:\n{show}");
+    }
+
+    #[test]
+    fn config_reads_toolbar_and_theme_fields_and_rejects_invalid_theme_color() {
+        let dir = TempDir::new("appearance-load");
+        let path = dir.file(
+            r##"
+[general]
+toolbar_mode = "toolbar"
+theme_mode = "system"
+theme_color = "#AbCdEf"
+"##,
+        );
+        let config = load_config(&path).expect("load appearance config");
+        assert_eq!(config.general.toolbar_mode, ToolbarMode::Toolbar);
+        assert_eq!(config.general.theme_mode, ThemeMode::System);
+        assert_eq!(config.general.theme_color, ThemeColor::new(0xAB, 0xCD, 0xEF));
+
+        let bad = dir.file("[general]\ntheme_color = \"#GGGGGG\"\n");
+        let error = load_config(&bad).unwrap_err().to_string();
+        assert!(error.contains("theme_color"), "error: {error}");
+        assert!(error.contains("invalid"), "error: {error}");
+
+        let bad_mode = dir.file("[general]\ntoolbar_mode = \"fancy\"\n");
+        let error = load_config(&bad_mode).unwrap_err().to_string();
+        assert!(error.contains("toolbar_mode") || error.contains("fancy"), "error: {error}");
     }
 
 }

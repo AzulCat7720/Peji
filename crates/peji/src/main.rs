@@ -27,24 +27,114 @@ use pdf_source::{
 };
 use peji_core::{
     Action, CommandBarCommand, CommandHistory, CommandLineEditor, CompletionSession,
-    ConfigCommand, FileMetadata, HelpCommand, HistoryNavigator, KeyBinding, KeyCode, LoadedConfig,
-    MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT, MetaCommand, MetadataEditError, MetadataEditor,
-    MetadataPatch, MetadataSource, NavigationCommand, OcrCommand, OcrError, OcrPlanStatus,
-    OcrService, OcrUseOutcome, OperationKind, OperationOutcome, PageCursor, Playlist, TextSelection, UndoRecord,
-    Viewport, WritebackManager, completion_candidates, crop_doc_region, format_size,
-    help_overview, help_topic, is_tier1_path, load_config, parse_command_bar_with_aliases,
-    remove_alias, reset_all_keybindings, reset_keybinding, save_alias, set_history_limit,
-    set_keybinding, set_metadata_backup, view_to_doc, write_default_config,
+    ConfigCommand, EdgeReveal, FileMetadata, GeneralSettings, HelpCommand, HistoryNavigator,
+    KeyBinding, KeyCode, LoadedConfig, MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT, MetaCommand,
+    MetadataEditError, MetadataEditor, MetadataPatch, MetadataSource, ModifierTapTracker,
+    NavigationCommand, OcrCommand, OcrError, OcrPlanStatus, OcrService, OcrUseOutcome,
+    OperationKind, OperationOutcome, PageCursor, Playlist, TextSelection, ThemeColor, ThemeMode,
+    ToolbarMode, UndoRecord, Viewport, WritebackManager, completion_candidates, crop_doc_region,
+    format_size, help_overview, help_topic, is_tier1_path, load_config,
+    parse_command_bar_with_aliases, parse_hex_color, remove_alias, reset_all_keybindings,
+    reset_keybinding, save_alias, set_history_limit, set_keybinding, set_metadata_backup,
+    set_theme_color, set_theme_mode, set_toolbar_mode, view_to_doc, write_default_config,
 };
 use render_plan::plan_render;
 use svg_source::{
-    INITIAL_SVG_SCALE, SvgDocument, is_svg_path, load_svg_document, render_svg_document,
+    INITIAL_SVG_SCALE, SvgDocument, is_svg_path, load_svg_document, rasterize_svg_bytes,
+    render_svg_document,
 };
 use writeback_worker::WritebackWorker;
 
 const STATUS_MESSAGE_DURATION: Duration = Duration::from_secs(3);
 const STATUS_FADE_DURATION: Duration = Duration::from_millis(450);
 const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+const MINIMAL_HINT_DURATION: Duration = Duration::from_millis(2200);
+const EDGE_REVEAL_FADE_DURATION: Duration = Duration::from_millis(160);
+const EDGE_TRIGGER_TOP_BAND: f32 = 58.0;
+const EDGE_TRIGGER_BOTTOM_BAND: f32 = 26.0;
+const EMBEDDED_LOGO_SVG: &[u8] = include_bytes!("../../../assets/LOGO/Peji_logo.svg");
+
+fn rasterize_embedded_logo(size: u32) -> Option<DecodedImage> {
+    rasterize_svg_bytes(EMBEDDED_LOGO_SVG, size, size).ok()
+}
+
+fn load_window_icon() -> Option<egui::IconData> {
+    // 128x128 keeps the X11 _NET_WM_ICON property well below the core
+    // protocol maximum request size while remaining crisp on HiDPI decals.
+    rasterize_embedded_logo(128).map(|decoded| egui::IconData {
+        rgba: decoded.rgba,
+        width: decoded.width,
+        height: decoded.height,
+    })
+}
+
+fn accent_color(color: ThemeColor) -> egui::Color32 {
+    egui::Color32::from_rgb(color.r, color.g, color.b)
+}
+
+fn accent_overlay_color(color: ThemeColor, alpha: u8) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(color.r, color.g, color.b, alpha)
+}
+
+fn contrast_text_color(color: ThemeColor) -> egui::Color32 {
+    // Perceived luminance (Rec. 601) decides between dark and light text.
+    let luminance = 0.299 * f32::from(color.r)
+        + 0.587 * f32::from(color.g)
+        + 0.114 * f32::from(color.b);
+    if luminance > 165.0 {
+        egui::Color32::from_rgb(16, 18, 22)
+    } else {
+        egui::Color32::WHITE
+    }
+}
+
+/// Apply the persisted theme mode and accent color to egui's dark/light styles.
+/// Both styles are updated so switching to "follow system" keeps the accent.
+fn apply_theme_to_context(ctx: &egui::Context, general: &GeneralSettings) {
+    let preference = match general.theme_mode {
+        ThemeMode::Dark => egui::ThemePreference::Dark,
+        ThemeMode::Light => egui::ThemePreference::Light,
+        ThemeMode::System => egui::ThemePreference::System,
+    };
+    ctx.set_theme(preference);
+    let accent = accent_color(general.theme_color);
+    let contrast = contrast_text_color(general.theme_color);
+    let selection_fill = accent_overlay_color(general.theme_color, 170);
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ctx.style_mut_of(theme, |style| {
+            let visuals = &mut style.visuals;
+            visuals.selection.bg_fill = selection_fill;
+            visuals.selection.stroke = egui::Stroke::new(1.0, contrast);
+            visuals.hyperlink_color = accent;
+            visuals.slider_trailing_fill = true;
+            visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, accent);
+            visuals.widgets.active.bg_stroke = egui::Stroke::new(1.5, accent);
+            visuals.widgets.active.bg_fill = accent;
+            visuals.widgets.active.weak_bg_fill = accent;
+            visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0, accent);
+        });
+    }
+    ctx.request_repaint();
+}
+
+fn fade_alpha(message: &StatusMessage, now: Instant) -> f32 {
+    if now >= message.fade_start {
+        let remaining = message.expires_at.saturating_duration_since(now).as_secs_f32();
+        let total = message.fade_duration.as_secs_f32().max(f32::EPSILON);
+        (remaining / total).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn with_alpha(color: egui::Color32, alpha: f32) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (alpha * f32::from(u8::MAX)).round() as u8,
+    )
+}
 
 /// The command bar opens on the typed `/` character, not on a physical key.
 ///
@@ -115,6 +205,7 @@ fn egui_key_for(key: KeyCode) -> Option<egui::Key> {
             '`' => egui::Key::Backtick,
             _ => return None,
         },
+        KeyCode::Alt => return None,
         KeyCode::Enter => egui::Key::Enter,
         KeyCode::Escape => egui::Key::Escape,
         KeyCode::Tab => egui::Key::Tab,
@@ -202,6 +293,7 @@ fn key_code_from_egui(key: egui::Key) -> Option<KeyCode> {
         egui::Key::Exclamationmark => KeyCode::Char('!'),
         egui::Key::OpenCurlyBracket => KeyCode::Char('{'),
         egui::Key::CloseCurlyBracket => KeyCode::Char('}'),
+        egui::Key::AltLeft | egui::Key::AltRight => KeyCode::Alt,
         egui::Key::Enter => KeyCode::Enter,
         egui::Key::Escape => KeyCode::Escape,
         egui::Key::Tab => KeyCode::Tab,
@@ -266,8 +358,12 @@ const RERENDER_DEBOUNCE: Duration = Duration::from_millis(180);
 
 fn main() -> eframe::Result {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
+    let mut viewport = egui::ViewportBuilder::default().with_inner_size([900.0, 640.0]);
+    if let Some(icon) = load_window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_inner_size([900.0, 640.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -341,10 +437,41 @@ struct StatusMessage {
 enum SettingsSection {
     #[default]
     General,
+    Appearance,
     Ocr,
     Keybindings,
     Aliases,
     About,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolbarButton {
+    OpenFile,
+    PrevFile,
+    NextFile,
+    ZoomIn,
+    ZoomOut,
+    FitToWindow,
+    ActualSize,
+    Rotate,
+    OcrToggle,
+    MetadataToggle,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolbarIcon {
+    OpenFile,
+    PrevFile,
+    NextFile,
+    ZoomIn,
+    ZoomOut,
+    FitToWindow,
+    ActualSize,
+    Rotate,
+    Ocr,
+    Metadata,
+    Settings,
 }
 
 #[derive(Debug, Clone)]
@@ -594,6 +721,8 @@ struct PejiApp {
     settings_error: Option<String>,
     settings_pending_delete_plan: Option<String>,
     settings_ocr_was_downloading: bool,
+    settings_theme_color_draft: String,
+    settings_modifier_tap: ModifierTapTracker,
     config_path: Option<PathBuf>,
     config: LoadedConfig,
     config_warning: Option<String>,
@@ -603,6 +732,12 @@ struct PejiApp {
     writeback_worker: WritebackWorker,
     pending_writeback_job: Option<u64>,
     status: Option<StatusMessage>,
+    location_hint: Option<StatusMessage>,
+    toolbar_mode: ToolbarMode,
+    toolbar_reveal: EdgeReveal,
+    toggle_tap: ModifierTapTracker,
+    last_frame_at: Instant,
+    logo_texture: Option<egui::TextureHandle>,
 }
 
 impl PejiApp {
@@ -660,6 +795,16 @@ impl PejiApp {
             });
         }
         history.set_limit(config.general.history_limit);
+        apply_theme_to_context(&cc.egui_ctx, &config.general);
+        let logo_texture = rasterize_embedded_logo(192).map(|decoded| {
+            cc.egui_ctx.load_texture(
+                "peji-about-logo",
+                to_color_image(&decoded),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        let toolbar_mode = config.general.toolbar_mode;
+        let settings_theme_color_draft = config.general.theme_color.to_hex();
 
         Self {
             playlist,
@@ -703,6 +848,8 @@ impl PejiApp {
             settings_error: None,
             settings_pending_delete_plan: None,
             settings_ocr_was_downloading: false,
+            settings_theme_color_draft,
+            settings_modifier_tap: ModifierTapTracker::new(),
             config_path,
             config,
             config_warning,
@@ -712,7 +859,45 @@ impl PejiApp {
             writeback_worker: WritebackWorker::new(),
             pending_writeback_job: None,
             status: None,
+            location_hint: None,
+            toolbar_mode,
+            toolbar_reveal: EdgeReveal::new(),
+            toggle_tap: ModifierTapTracker::new(),
+            last_frame_at: Instant::now(),
+            logo_texture,
         }
+    }
+
+    fn set_location_hint(&mut self, text: String, ctx: &egui::Context) {
+        let now = Instant::now();
+        let expires_at = now + MINIMAL_HINT_DURATION;
+        let fade_start = expires_at - STATUS_FADE_DURATION;
+        self.location_hint = Some(StatusMessage {
+            text,
+            expires_at,
+            fade_start,
+            fade_duration: STATUS_FADE_DURATION,
+            error: false,
+        });
+        ctx.request_repaint();
+        ctx.request_repaint_after(fade_start - now);
+    }
+
+    fn show_location_hint(&mut self, ctx: &egui::Context) {
+        let Some((index, total)) = self.playlist.position() else {
+            return;
+        };
+        let file_name = self
+            .playlist
+            .current_path()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut text = format!("{index} / {total} · {file_name}");
+        if let Some(cursor) = self.pdf_page {
+            text.push_str(&format!(" · Page {} / {}", cursor.current_page(), cursor.total()));
+        }
+        self.set_location_hint(text, ctx);
     }
 
     fn set_status(&mut self, text: impl Into<String>, ctx: &egui::Context) {
@@ -750,6 +935,7 @@ impl PejiApp {
             fade_duration,
             error,
         });
+        ctx.request_repaint();
         if fade_start > now {
             ctx.request_repaint_after(fade_start - now);
         } else {
@@ -1012,6 +1198,7 @@ impl PejiApp {
                 self.page_change_pending = false;
                 self.last_rerender_scale = None;
                 self.rerender_due = None;
+                self.show_location_hint(ctx);
             }
             Ok(JobOutcome::Rerender { .. }) => {}
             Err(message) => {
@@ -1078,6 +1265,7 @@ impl PejiApp {
                     self.viewport = None;
                     self.last_rerender_scale = None;
                     self.rerender_due = None;
+                    self.show_location_hint(ctx);
                 }
             }
             Ok(JobOutcome::Document { .. }) => {}
@@ -1456,6 +1644,51 @@ impl PejiApp {
                 }
             }
         }
+    }
+
+    fn dispatch_action(&mut self, action: Action, ctx: &egui::Context) {
+        let center = ctx.content_rect();
+        let anchor = ViewPoint::new(
+            f64::from(center.width() / 2.0),
+            f64::from(center.height() / 2.0),
+        );
+        match action {
+            Action::CommandBar => self.command_bar.activate(),
+            Action::Settings => self.open_settings(),
+            Action::ToggleToolbar => self.toggle_toolbar_mode(ctx),
+            Action::ZoomIn => self.pending_commands.push(Command::Zoom {
+                factor: 1.25,
+                anchor,
+            }),
+            Action::ZoomOut => self.pending_commands.push(Command::Zoom {
+                factor: 1.0 / 1.25,
+                anchor,
+            }),
+            Action::ClearSelection if self.metadata_panel_open => {
+                self.metadata_panel_open = false;
+            }
+            _ => {
+                if let Some(command) = action.to_command() {
+                    self.pending_commands.push(command);
+                }
+            }
+        }
+    }
+
+    fn toggle_toolbar_mode(&mut self, ctx: &egui::Context) {
+        let mode = self.toolbar_mode.toggled();
+        self.toolbar_mode = mode;
+        self.config.general.toolbar_mode = mode;
+        self.toolbar_reveal.reset();
+        self.settings_error = None;
+        if let Some(path) = self.config_path.clone() {
+            match set_toolbar_mode(&path, mode) {
+                Ok(config) => self.apply_loaded_config(config, ctx),
+                Err(error) => self.settings_error = Some(error.to_string()),
+            }
+        }
+        self.set_status(format!("界面模式：{}", mode.label()), ctx);
+        ctx.request_repaint();
     }
 
     fn apply_ocr_command(&mut self, command: OcrCommand, ctx: &egui::Context) {
@@ -2367,9 +2600,11 @@ impl PejiApp {
         self.help_panel = None;
         self.settings_open = true;
         self.settings_recording_action = None;
+        self.settings_modifier_tap.cancel();
         self.settings_error = None;
         self.settings_pending_delete_plan = None;
         self.settings_history_draft = self.config.general.history_limit;
+        self.settings_theme_color_draft = self.config.general.theme_color.to_hex();
         self.sync_alias_rows();
     }
 
@@ -2386,9 +2621,12 @@ impl PejiApp {
             .collect();
     }
 
-    fn apply_loaded_config(&mut self, config: LoadedConfig) {
+    fn apply_loaded_config(&mut self, config: LoadedConfig, ctx: &egui::Context) {
         let history_limit = config.general.history_limit;
+        let toolbar_mode = config.general.toolbar_mode;
+        let theme_color_draft = config.general.theme_color.to_hex();
         let summary = config.conflict_summary();
+        let mode_changed = self.toolbar_mode != toolbar_mode;
         self.config = config;
         self.config_warning = summary;
         self.writeback_manager
@@ -2397,6 +2635,12 @@ impl PejiApp {
         if let Some(path) = &self.history_path {
             let _ = self.history.save_to(path);
         }
+        self.toolbar_mode = toolbar_mode;
+        if mode_changed {
+            self.toolbar_reveal.reset();
+        }
+        self.settings_theme_color_draft = theme_color_draft;
+        apply_theme_to_context(ctx, &self.config.general);
         if self.settings_open {
             self.settings_history_draft = history_limit;
             self.sync_alias_rows();
@@ -2409,7 +2653,7 @@ impl PejiApp {
         };
         match load_config(&path) {
             Ok(config) => {
-                self.apply_loaded_config(config);
+                self.apply_loaded_config(config, ctx);
                 self.settings_error = None;
             }
             Err(error) => {
@@ -2426,7 +2670,7 @@ impl PejiApp {
         };
         match load_config(&path) {
             Ok(config) => {
-                self.apply_loaded_config(config);
+                self.apply_loaded_config(config, ctx);
                 let summary = self.config.conflict_summary();
                 self.config_warning = summary.clone();
                 if let Some(summary) = summary {
@@ -2456,7 +2700,7 @@ impl PejiApp {
         };
         match set_metadata_backup(&path, backup) {
             Ok(config) => {
-                self.apply_loaded_config(config);
+                self.apply_loaded_config(config, ctx);
                 self.writeback_manager.set_backup_enabled(backup);
                 self.settings_error = None;
                 self.set_status(format!("已保存：metadata.backup = {backup}"), ctx);
@@ -2473,7 +2717,7 @@ impl PejiApp {
         };
         match set_history_limit(&path, limit) {
             Ok(config) => {
-                self.apply_loaded_config(config);
+                self.apply_loaded_config(config, ctx);
                 self.settings_error = None;
                 self.set_status(format!("已保存：history_limit = {limit}"), ctx);
             }
@@ -2481,6 +2725,57 @@ impl PejiApp {
                 self.settings_error = Some(error.to_string());
                 self.settings_history_draft = self.config.general.history_limit;
             }
+        }
+    }
+
+    fn settings_apply_toolbar_mode(&mut self, mode: ToolbarMode, ctx: &egui::Context) {
+        let Some(path) = self.config_path.clone() else {
+            self.toolbar_mode = mode;
+            self.config.general.toolbar_mode = mode;
+            self.toolbar_reveal.reset();
+            ctx.request_repaint();
+            return;
+        };
+        match set_toolbar_mode(&path, mode) {
+            Ok(config) => {
+                self.apply_loaded_config(config, ctx);
+                self.settings_error = None;
+                self.set_status(format!("已保存：toolbar_mode = {}", mode.as_str()), ctx);
+            }
+            Err(error) => self.settings_error = Some(error.to_string()),
+        }
+    }
+
+    fn settings_apply_theme_mode(&mut self, mode: ThemeMode, ctx: &egui::Context) {
+        let Some(path) = self.config_path.clone() else {
+            self.config.general.theme_mode = mode;
+            apply_theme_to_context(ctx, &self.config.general);
+            return;
+        };
+        match set_theme_mode(&path, mode) {
+            Ok(config) => {
+                self.apply_loaded_config(config, ctx);
+                self.settings_error = None;
+                self.set_status(format!("已保存：theme_mode = {}", mode.as_str()), ctx);
+            }
+            Err(error) => self.settings_error = Some(error.to_string()),
+        }
+    }
+
+    fn settings_apply_theme_color(&mut self, color: ThemeColor, ctx: &egui::Context) {
+        let Some(path) = self.config_path.clone() else {
+            self.config.general.theme_color = color;
+            self.settings_theme_color_draft = color.to_hex();
+            apply_theme_to_context(ctx, &self.config.general);
+            return;
+        };
+        match set_theme_color(&path, color) {
+            Ok(config) => {
+                self.apply_loaded_config(config, ctx);
+                self.settings_error = None;
+                self.set_status(format!("已保存：theme_color = {}", color.to_hex()), ctx);
+            }
+            Err(error) => self.settings_error = Some(error.to_string()),
         }
     }
 
@@ -2496,7 +2791,7 @@ impl PejiApp {
         };
         match set_keybinding(&path, &self.config, action, binding) {
             Ok(config) => {
-                self.apply_loaded_config(config);
+                self.apply_loaded_config(config, ctx);
                 self.settings_error = None;
                 self.set_status(format!("键位已保存：{} = {}", action.name(), binding), ctx);
             }
@@ -2513,7 +2808,7 @@ impl PejiApp {
         };
         match reset_keybinding(&path, action) {
             Ok(config) => {
-                self.apply_loaded_config(config);
+                self.apply_loaded_config(config, ctx);
                 self.settings_recording_action = None;
                 self.settings_error = None;
                 self.set_status(format!("已恢复默认键位：{}", action.name()), ctx);
@@ -2529,7 +2824,7 @@ impl PejiApp {
         };
         match reset_all_keybindings(&path) {
             Ok(config) => {
-                self.apply_loaded_config(config);
+                self.apply_loaded_config(config, ctx);
                 self.settings_recording_action = None;
                 self.settings_error = None;
                 self.set_status("已恢复全部默认键位", ctx);
@@ -2548,7 +2843,7 @@ impl PejiApp {
         };
         match save_alias(&path, Some(&row.original), &row.alias, &row.target) {
             Ok(config) => {
-                self.apply_loaded_config(config);
+                self.apply_loaded_config(config, ctx);
                 self.settings_error = None;
                 self.set_status("命令别名已保存", ctx);
             }
@@ -2566,7 +2861,7 @@ impl PejiApp {
         };
         match remove_alias(&path, &row.original) {
             Ok(config) => {
-                self.apply_loaded_config(config);
+                self.apply_loaded_config(config, ctx);
                 self.settings_error = None;
                 self.set_status(format!("已删除别名：{}", row.original), ctx);
             }
@@ -2583,7 +2878,7 @@ impl PejiApp {
         };
         match save_alias(&path, None, &alias, &target) {
             Ok(config) => {
-                self.apply_loaded_config(config);
+                self.apply_loaded_config(config, ctx);
                 self.settings_alias_new_name.clear();
                 self.settings_alias_new_target.clear();
                 self.settings_error = None;
@@ -2688,6 +2983,13 @@ impl PejiApp {
                             cancelled = true;
                             break;
                         }
+                        if matches!(key, egui::Key::AltLeft | egui::Key::AltRight) {
+                            // Could become a standalone Alt tap or the start of
+                            // Alt+key; wait for the release/next key to decide.
+                            self.settings_modifier_tap.key_down();
+                            continue;
+                        }
+                        self.settings_modifier_tap.other_input();
                         if let Some(code) = key_code_from_egui(key) {
                             let ctrl = modifiers.command || modifiers.ctrl;
                             captured =
@@ -2695,9 +2997,35 @@ impl PejiApp {
                             break;
                         }
                     }
+                    egui::Event::Key {
+                        key: egui::Key::AltLeft | egui::Key::AltRight,
+                        pressed: false,
+                        ..
+                    } => {
+                        if self.settings_modifier_tap.key_up() {
+                            captured = Some(KeyBinding::new(KeyCode::Alt, false, false, false));
+                            break;
+                        }
+                    }
+                    egui::Event::ModifiersChanged(modifiers) => {
+                        if modifiers.alt {
+                            self.settings_modifier_tap.key_down();
+                        } else if self.settings_modifier_tap.is_down()
+                            && self.settings_modifier_tap.key_up()
+                        {
+                            captured = Some(KeyBinding::new(KeyCode::Alt, false, false, false));
+                            break;
+                        }
+                    }
                     egui::Event::Copy => {
+                        self.settings_modifier_tap.other_input();
                         captured = Some(KeyBinding::new(KeyCode::Char('C'), true, false, false));
                         break;
+                    }
+                    egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::PointerButton { pressed: true, .. } => {
+                        self.settings_modifier_tap.other_input();
                     }
                     _ => {}
                 }
@@ -2710,10 +3038,12 @@ impl PejiApp {
                             egui::Event::Key { .. }
                                 | egui::Event::Text(_)
                                 | egui::Event::Paste(_)
+                                | egui::Event::ModifiersChanged(_)
                         )
                     });
                 });
                 self.settings_recording_action = None;
+                self.settings_modifier_tap.cancel();
                 if cancelled {
                     self.settings_error = None;
                 } else if let Some(binding) = captured {
@@ -2728,6 +3058,7 @@ impl PejiApp {
         }) {
             self.settings_open = false;
             self.settings_recording_action = None;
+            self.settings_modifier_tap.cancel();
             self.settings_pending_delete_plan = None;
             self.settings_error = None;
         }
@@ -2764,6 +3095,102 @@ impl PejiApp {
             ui.label(egui::RichText::new("配置文件").strong());
             ui.monospace(path.display().to_string());
         }
+        if let Some(error) = &self.settings_error {
+            ui.add_space(6.0);
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+    }
+
+    fn draw_settings_appearance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("外观");
+        ui.label("主题与界面模式修改会立即写入 config.toml 并应用到当前窗口。");
+        ui.add_space(8.0);
+
+        ui.label(egui::RichText::new("界面模式").strong());
+        ui.horizontal(|ui| {
+            for mode in [ToolbarMode::Minimal, ToolbarMode::Toolbar] {
+                if ui
+                    .selectable_label(self.toolbar_mode == mode, mode.label())
+                    .clicked()
+                    && self.toolbar_mode != mode
+                {
+                    self.settings_apply_toolbar_mode(mode, ctx);
+                }
+            }
+        });
+        let toggle_hint = self
+            .config
+            .keybindings
+            .bindings_for(Action::ToggleToolbar)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        let toggle_hint = if toggle_hint.is_empty() {
+            "(未绑定)".to_string()
+        } else {
+            toggle_hint.join(" / ")
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "极简模式仅显示图片与短暂提示，鼠标移到窗口顶部或底部边缘时临时浮现工具栏。切换快捷键：{toggle_hint}（单独按下并释放）"
+            ))
+            .small(),
+        );
+        ui.add_space(10.0);
+
+        ui.label(egui::RichText::new("主题模式").strong());
+        ui.horizontal(|ui| {
+            for mode in [ThemeMode::Dark, ThemeMode::Light, ThemeMode::System] {
+                if ui
+                    .selectable_label(self.config.general.theme_mode == mode, mode.label())
+                    .clicked()
+                    && self.config.general.theme_mode != mode
+                {
+                    self.settings_apply_theme_mode(mode, ctx);
+                }
+            }
+        });
+        ui.add_space(10.0);
+
+        ui.label(egui::RichText::new("主题色").strong());
+        let accent = accent_color(self.config.general.theme_color);
+        let mut rgb = self.config.general.theme_color.rgb();
+        ui.horizontal(|ui| {
+            ui.label("颜色选择器");
+            let response = ui.color_edit_button_srgb(&mut rgb);
+            if response.changed() {
+                let color = ThemeColor::new(rgb[0], rgb[1], rgb[2]);
+                if color != self.config.general.theme_color {
+                    self.settings_apply_theme_color(color, ctx);
+                }
+            }
+            ui.label(egui::RichText::new(self.config.general.theme_color.to_hex()).color(accent).monospace());
+        });
+        ui.horizontal(|ui| {
+            ui.label("十六进制");
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut self.settings_theme_color_draft)
+                    .desired_width(120.0)
+                    .hint_text("#RRGGBB"),
+            );
+            let submitted = response.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter));
+            if ui.button("应用").clicked() || submitted {
+                match parse_hex_color(&self.settings_theme_color_draft) {
+                    Ok(color) => self.settings_apply_theme_color(color, ctx),
+                    Err(error) => {
+                        self.settings_error = Some(error);
+                    }
+                }
+            }
+            if ui.button("恢复默认").clicked() {
+                self.settings_apply_theme_color(ThemeColor::DEFAULT, ctx);
+            }
+        });
+        ui.label(
+            egui::RichText::new("应用到工具栏选中态、命令栏提示符、选区高亮、设置控件和状态栏关键信息。")
+                .small(),
+        );
         if let Some(error) = &self.settings_error {
             ui.add_space(6.0);
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -2965,6 +3392,7 @@ impl PejiApp {
         }
         if let Some(action) = record_action {
             self.settings_recording_action = Some(action);
+            self.settings_modifier_tap.cancel();
             self.settings_error = None;
         }
         if let Some(action) = reset_action {
@@ -3040,16 +3468,32 @@ impl PejiApp {
 
     fn draw_settings_about(&mut self, ui: &mut egui::Ui) {
         ui.heading("关于");
-        ui.label(format!("Peji {}", env!("CARGO_PKG_VERSION")));
-        ui.label("面向 Windows + Linux + macOS 的轻量 Rust 图片查看器。");
-        ui.add_space(6.0);
         ui.horizontal(|ui| {
-            ui.label("仓库:");
-            ui.hyperlink_to(
-                "https://github.com/AzulCat7720/Peji",
-                "https://github.com/AzulCat7720/Peji",
-            );
+            if let Some(texture) = &self.logo_texture {
+                egui::Frame::NONE
+                    .fill(egui::Color32::from_rgb(245, 247, 250))
+                    .corner_radius(18.0)
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                            texture.id(),
+                            egui::vec2(96.0, 96.0),
+                        )));
+                    });
+            }
+            ui.vertical(|ui| {
+                ui.heading(format!("Peji {}", env!("CARGO_PKG_VERSION")));
+                ui.label("面向 Windows + Linux + macOS 的轻量 Rust 图片查看器。");
+                ui.horizontal(|ui| {
+                    ui.label("仓库:");
+                    ui.hyperlink_to(
+                        "https://github.com/AzulCat7720/Peji",
+                        "https://github.com/AzulCat7720/Peji",
+                    );
+                });
+            });
         });
+        ui.add_space(6.0);
         ui.add_space(10.0);
         ui.label(egui::RichText::new("许可证清单").strong());
         for (name, license) in [
@@ -3093,6 +3537,7 @@ impl PejiApp {
                         ui.set_width(130.0);
                         for (section, label) in [
                             (SettingsSection::General, "通用"),
+                            (SettingsSection::Appearance, "外观"),
                             (SettingsSection::Ocr, "OCR"),
                             (SettingsSection::Keybindings, "键位"),
                             (SettingsSection::Aliases, "命令别名"),
@@ -3125,6 +3570,9 @@ impl PejiApp {
                                 SettingsSection::General => {
                                     self.draw_settings_general(ui, &ctx);
                                 }
+                                SettingsSection::Appearance => {
+                                    self.draw_settings_appearance(ui, &ctx);
+                                }
                                 SettingsSection::Ocr => self.draw_settings_ocr(ui, &ctx),
                                 SettingsSection::Keybindings => {
                                     self.draw_settings_keybindings(ui, &ctx);
@@ -3144,6 +3592,7 @@ impl PejiApp {
     }
 
     fn draw_command_bar(&mut self, ui: &mut egui::Ui) {
+        let accent = accent_color(self.config.general.theme_color);
         let blink_elapsed = self
             .command_bar
             .blink_epoch
@@ -3212,13 +3661,17 @@ impl PejiApp {
                         0.0,
                         egui::TextFormat {
                             font_id: font_id.clone(),
-                            color: ui.visuals().strong_text_color(),
+                            color: accent,
+                            background: accent_overlay_color(
+                                self.config.general.theme_color,
+                                40,
+                            ),
                             ..Default::default()
                         },
                     );
                     job.append(before, 0.0, normal.clone());
                     let cursor_color = if cursor_visible {
-                        ui.visuals().strong_text_color()
+                        accent
                     } else {
                         egui::Color32::TRANSPARENT
                     };
@@ -3263,6 +3716,265 @@ impl PejiApp {
                     });
             }
         });
+    }
+
+    fn shortcut_hint(&self, action: Action) -> String {
+        let bindings = self.config.keybindings.bindings_for(action);
+        if bindings.is_empty() {
+            "(未绑定)".to_string()
+        } else {
+            bindings
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" / ")
+        }
+    }
+
+    fn draw_toolbar_contents(&mut self, ui: &mut egui::Ui) {
+        let theme_color = self.config.general.theme_color;
+        let accent = accent_color(theme_color);
+        let ocr_enabled = self.ocr.as_ref().is_some_and(|service| service.enabled());
+        let metadata_open = self.metadata_panel_open;
+        let buttons: Vec<(ToolbarButton, ToolbarIcon, String, bool)> = vec![
+            (
+                ToolbarButton::OpenFile,
+                ToolbarIcon::OpenFile,
+                "打开文件 (/open <路径>)".to_string(),
+                false,
+            ),
+            (
+                ToolbarButton::PrevFile,
+                ToolbarIcon::PrevFile,
+                format!("上一张 ({})", self.shortcut_hint(Action::PrevFile)),
+                false,
+            ),
+            (
+                ToolbarButton::NextFile,
+                ToolbarIcon::NextFile,
+                format!("下一张 ({})", self.shortcut_hint(Action::NextFile)),
+                false,
+            ),
+            (
+                ToolbarButton::ZoomIn,
+                ToolbarIcon::ZoomIn,
+                format!("放大 ({})", self.shortcut_hint(Action::ZoomIn)),
+                false,
+            ),
+            (
+                ToolbarButton::ZoomOut,
+                ToolbarIcon::ZoomOut,
+                format!("缩小 ({})", self.shortcut_hint(Action::ZoomOut)),
+                false,
+            ),
+            (
+                ToolbarButton::FitToWindow,
+                ToolbarIcon::FitToWindow,
+                format!("适应窗口 ({})", self.shortcut_hint(Action::FitToWindow)),
+                false,
+            ),
+            (
+                ToolbarButton::ActualSize,
+                ToolbarIcon::ActualSize,
+                format!("实际大小 ({})", self.shortcut_hint(Action::ActualSize)),
+                false,
+            ),
+            (
+                ToolbarButton::Rotate,
+                ToolbarIcon::Rotate,
+                format!("旋转 ({})", self.shortcut_hint(Action::Rotate)),
+                false,
+            ),
+            (
+                ToolbarButton::OcrToggle,
+                ToolbarIcon::Ocr,
+                format!(
+                    "OCR 开关：{} (/ocr {})",
+                    if ocr_enabled { "已启用" } else { "已关闭" },
+                    if ocr_enabled { "off" } else { "on" }
+                ),
+                ocr_enabled,
+            ),
+            (
+                ToolbarButton::MetadataToggle,
+                ToolbarIcon::Metadata,
+                "元数据面板 (/meta)".to_string(),
+                metadata_open,
+            ),
+            (
+                ToolbarButton::Settings,
+                ToolbarIcon::Settings,
+                format!("设置 ({})", self.shortcut_hint(Action::Settings)),
+                false,
+            ),
+        ];
+        let mut clicked = None;
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
+            for (button, icon, tooltip, selected) in &buttons {
+                if toolbar_icon_button(ui, *icon, *selected, theme_color, accent, tooltip).clicked()
+                {
+                    clicked = Some(*button);
+                }
+            }
+        });
+        if let Some(button) = clicked {
+            let ctx = ui.ctx().clone();
+            self.handle_toolbar_button(button, &ctx);
+        }
+    }
+
+    fn handle_toolbar_button(&mut self, button: ToolbarButton, ctx: &egui::Context) {
+        match button {
+            ToolbarButton::OpenFile => {
+                self.command_bar.activate();
+                self.command_bar.editor.set_text("/open ");
+                self.command_bar.touched();
+                ctx.request_repaint();
+            }
+            ToolbarButton::PrevFile => self.dispatch_action(Action::PrevFile, ctx),
+            ToolbarButton::NextFile => self.dispatch_action(Action::NextFile, ctx),
+            ToolbarButton::ZoomIn => self.dispatch_action(Action::ZoomIn, ctx),
+            ToolbarButton::ZoomOut => self.dispatch_action(Action::ZoomOut, ctx),
+            ToolbarButton::FitToWindow => self.dispatch_action(Action::FitToWindow, ctx),
+            ToolbarButton::ActualSize => self.dispatch_action(Action::ActualSize, ctx),
+            ToolbarButton::Rotate => self.dispatch_action(Action::Rotate, ctx),
+            ToolbarButton::OcrToggle => {
+                let enabled = self.ocr.as_ref().is_some_and(|service| service.enabled());
+                self.apply_ocr_command(
+                    if enabled { OcrCommand::Off } else { OcrCommand::On },
+                    ctx,
+                );
+            }
+            ToolbarButton::MetadataToggle => {
+                self.apply_meta_command(MetaCommand::Toggle, ctx);
+            }
+            ToolbarButton::Settings => self.dispatch_action(Action::Settings, ctx),
+        }
+    }
+
+    fn draw_top_toolbar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("peji_toolbar").show(ui, |ui| {
+            egui::Frame::NONE
+                .fill(ui.visuals().panel_fill)
+                .inner_margin(egui::Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    self.draw_toolbar_contents(ui);
+                });
+        });
+    }
+
+    fn draw_status_bar(&self, ui: &mut egui::Ui) {
+        let accent = accent_color(self.config.general.theme_color);
+        egui::Panel::bottom("peji_status_bar").show(ui, |ui| {
+            egui::Frame::NONE
+                .fill(ui.visuals().panel_fill)
+                .inner_margin(egui::Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let file_name = self
+                            .playlist
+                            .current_path()
+                            .and_then(Path::file_name)
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "(未打开文件)".to_string());
+                        ui.label(egui::RichText::new(file_name).strong());
+                        if let Some((index, total)) = self.playlist.position() {
+                            ui.separator();
+                            ui.label(
+                                egui::RichText::new(format!("{index} / {total}"))
+                                    .color(accent)
+                                    .strong(),
+                            );
+                        }
+                        if let Some(cursor) = self.pdf_page {
+                            ui.separator();
+                            ui.label(format!(
+                                "Page {} / {}",
+                                cursor.current_page(),
+                                cursor.total()
+                            ));
+                        }
+                        ui.separator();
+                        let zoom = self
+                            .viewport
+                            .as_ref()
+                            .map(|viewport| format!("{:.0}%", viewport.scale() * 100.0))
+                            .unwrap_or_else(|| "--%".to_string());
+                        ui.label(
+                            egui::RichText::new(format!("缩放 {zoom}"))
+                                .color(accent)
+                                .strong(),
+                        );
+                        if let Some(service) = &self.ocr {
+                            let settings = service.settings();
+                            if settings.enabled {
+                                ui.separator();
+                                let plan_label = settings
+                                    .current_plan
+                                    .as_deref()
+                                    .map(|id| {
+                                        service
+                                            .registry()
+                                            .plans()
+                                            .iter()
+                                            .find(|plan| plan.id == id)
+                                            .map(|plan| plan.name.clone())
+                                            .unwrap_or_else(|| id.to_string())
+                                    })
+                                    .unwrap_or_else(|| "未选择方案".to_string());
+                                ui.label(
+                                    egui::RichText::new(format!("OCR: {plan_label}"))
+                                        .color(accent)
+                                        .strong(),
+                                );
+                            }
+                        }
+                    });
+                });
+        });
+    }
+
+    fn update_minimal_reveal(&mut self, ctx: &egui::Context, dt: Duration) {
+        if self.toolbar_mode.is_toolbar() {
+            self.toolbar_reveal.reset();
+            return;
+        }
+        let rect = ctx.content_rect();
+        let near_edge = ctx.input(|input| input.pointer.hover_pos()).is_some_and(|pointer| {
+            pointer.y <= rect.top() + EDGE_TRIGGER_TOP_BAND
+                || pointer.y >= rect.bottom() - EDGE_TRIGGER_BOTTOM_BAND
+        });
+        self.toolbar_reveal.update(
+            near_edge,
+            dt.min(Duration::from_millis(100)),
+            EDGE_REVEAL_FADE_DURATION,
+        );
+        if self.toolbar_reveal.is_animating(near_edge) {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    fn draw_minimal_edge_toolbar(&mut self, ui: &mut egui::Ui) {
+        if self.toolbar_mode.is_toolbar() {
+            return;
+        }
+        let alpha = self.toolbar_reveal.alpha();
+        if alpha <= 0.001 {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        egui::Area::new(egui::Id::unique("peji_minimal_edge_toolbar"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 6.0))
+            .show(&ctx, |ui| {
+                ui.multiply_opacity(alpha);
+                egui::Frame::popup(ui.style())
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        self.draw_toolbar_contents(ui);
+                    });
+            });
     }
 
     fn draw_help_panel(&mut self, ui: &egui::Ui) {
@@ -3331,9 +4043,94 @@ impl PejiApp {
                 )
             })
             .collect();
+
+        // Standalone modifier binding (default `Alt` for toggle_toolbar):
+        // trigger only on a press-and-release that was not part of a chord.
+        let alt_tap_enabled = binding_table.iter().any(|(action, bindings)| {
+            *action == Action::ToggleToolbar
+                && bindings.iter().any(|binding| {
+                    binding.key == KeyCode::Alt && !binding.ctrl && !binding.shift && !binding.alt
+                })
+        });
+        if alt_tap_enabled {
+            let events = ui.input(|input| input.events.clone());
+            let mut toggled = false;
+            for event in events {
+                match event {
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                        ..
+                    } => {
+                        if matches!(key, egui::Key::AltLeft | egui::Key::AltRight)
+                            && !modifiers.ctrl
+                            && !modifiers.command
+                            && !modifiers.shift
+                        {
+                            self.toggle_tap.key_down();
+                        } else {
+                            if modifiers.alt {
+                                self.toggle_tap.key_down();
+                            }
+                            self.toggle_tap.other_input();
+                        }
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        repeat: true,
+                        ..
+                    } => {
+                        if !matches!(key, egui::Key::AltLeft | egui::Key::AltRight) {
+                            self.toggle_tap.other_input();
+                        }
+                    }
+                    egui::Event::Key {
+                        key: egui::Key::AltLeft | egui::Key::AltRight,
+                        pressed: false,
+                        ..
+                    } => {
+                        if self.toggle_tap.key_up() {
+                            toggled = true;
+                        }
+                    }
+                    egui::Event::ModifiersChanged(modifiers) => {
+                        if modifiers.alt {
+                            self.toggle_tap.key_down();
+                        } else if self.toggle_tap.is_down() && self.toggle_tap.key_up() {
+                            toggled = true;
+                        }
+                    }
+                    egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::PointerButton { pressed: true, .. }
+                    | egui::Event::MouseWheel { .. }
+                    | egui::Event::Copy => self.toggle_tap.other_input(),
+                    egui::Event::WindowFocused(false) => self.toggle_tap.cancel(),
+                    _ => {}
+                }
+            }
+            if toggled {
+                triggered_actions.push(Action::ToggleToolbar);
+            }
+        } else {
+            self.toggle_tap.cancel();
+        }
+
         for (action, bindings) in binding_table {
             let mut triggered = false;
             for binding in &bindings {
+                if action == Action::ToggleToolbar
+                    && alt_tap_enabled
+                    && binding.key == KeyCode::Alt
+                    && !binding.ctrl
+                    && !binding.shift
+                    && !binding.alt
+                {
+                    continue;
+                }
                 if action == Action::Copy
                     && copy_event
                     && binding.ctrl
@@ -3355,32 +4152,9 @@ impl PejiApp {
                 triggered_actions.push(action);
             }
         }
-        let center = ui.ctx().content_rect();
-        let anchor = ViewPoint::new(
-            f64::from(center.width() / 2.0),
-            f64::from(center.height() / 2.0),
-        );
         for action in triggered_actions {
-            match action {
-                Action::CommandBar => {}
-                Action::Settings => self.open_settings(),
-                Action::ZoomIn => self.pending_commands.push(Command::Zoom {
-                    factor: 1.25,
-                    anchor,
-                }),
-                Action::ZoomOut => self.pending_commands.push(Command::Zoom {
-                    factor: 1.0 / 1.25,
-                    anchor,
-                }),
-                Action::ClearSelection if self.metadata_panel_open => {
-                    self.metadata_panel_open = false;
-                }
-                _ => {
-                    if let Some(command) = action.to_command() {
-                        self.pending_commands.push(command);
-                    }
-                }
-            }
+            let ctx = ui.ctx().clone();
+            self.dispatch_action(action, &ctx);
         }
     }
 
@@ -3607,12 +4381,25 @@ impl PejiApp {
                         output.doc_to_view,
                         output.draw_rect,
                     );
+                    let accent = accent_overlay_color(self.config.general.theme_color, 255);
                     let boxes = self.text_selection.selected_boxes();
                     if !boxes.is_empty() {
-                        draw_selection_overlay(ui, view_rect.min, output.doc_to_view, &boxes);
+                        draw_selection_overlay(
+                            ui,
+                            view_rect.min,
+                            output.doc_to_view,
+                            &boxes,
+                            accent_overlay_color(self.config.general.theme_color, 96),
+                        );
                     }
                     if let Some(rect) = self.ocr_drag_rect {
-                        draw_drag_box(ui, view_rect.min, output.doc_to_view, rect);
+                        draw_drag_box(
+                            ui,
+                            view_rect.min,
+                            output.doc_to_view,
+                            rect,
+                            accent,
+                        );
                     }
                 }
             } else if let Some(message) = &self.error {
@@ -3794,57 +4581,32 @@ impl PejiApp {
     }
 
     fn draw_location_overlay(&self, ui: &egui::Ui) {
-        let Some((index, total)) = self.playlist.position() else {
+        if self.toolbar_mode.is_minimal() {
             return;
-        };
-        // CJK filename glyphs come from the system CJK fallback registered at
-        // startup (see `fonts::install_cjk_font`); egui's Latin defaults remain.
-        let file_name = self
-            .playlist
-            .current_path()
-            .and_then(Path::file_name)
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
+        }
         let notice = self
             .image
             .as_ref()
             .and_then(|image| image.notice.as_deref());
-        let page_label = self
-            .pdf_page
-            .map(|cursor| format!("Page {} / {}", cursor.current_page(), cursor.total()));
         let status_display = self.status.as_ref().map(|status| {
             let now = Instant::now();
-            let alpha = if now >= status.fade_start {
-                let remaining = status.expires_at.saturating_duration_since(now).as_secs_f32();
-                let total = status.fade_duration.as_secs_f32().max(f32::EPSILON);
-                (remaining / total).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
+            let alpha = fade_alpha(status, now);
             let base = if status.error {
                 ui.visuals().error_fg_color
             } else {
                 ui.visuals().strong_text_color()
             };
-            let color = egui::Color32::from_rgba_unmultiplied(
-                base.r(),
-                base.g(),
-                base.b(),
-                (alpha * f32::from(u8::MAX)).round() as u8,
-            );
-            (status.text.as_str(), color)
+            (status.text.as_str(), with_alpha(base, alpha))
         });
         let config_warning = self.config_warning.as_deref();
+        if notice.is_none() && status_display.is_none() && config_warning.is_none() {
+            return;
+        }
 
-        egui::Area::new(egui::Id::unique("peji_location"))
-            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
+        egui::Area::new(egui::Id::unique("peji_toolbar_notices"))
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 48.0))
             .show(ui.ctx(), |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
-                    ui.label(format!("{index} / {total}"));
-                    ui.label(file_name);
-                    if let Some(page_label) = page_label {
-                        ui.label(page_label);
-                    }
                     if let Some(notice) = notice {
                         ui.set_max_width(360.0);
                         ui.label(egui::RichText::new(notice).color(ui.visuals().warn_fg_color));
@@ -3863,6 +4625,257 @@ impl PejiApp {
                     }
                 });
             });
+    }
+
+    fn draw_minimal_overlays(&self, ui: &egui::Ui) {
+        if self.toolbar_mode.is_toolbar() {
+            return;
+        }
+        let now = Instant::now();
+        let location_display = self.location_hint.as_ref().and_then(|hint| {
+            if now >= hint.expires_at {
+                return None;
+            }
+            let alpha = fade_alpha(hint, now);
+            (alpha > 0.01).then(|| {
+                (
+                    hint.text.as_str(),
+                    with_alpha(ui.visuals().strong_text_color(), alpha),
+                )
+            })
+        });
+        let status_display = self.status.as_ref().and_then(|status| {
+            if now >= status.expires_at {
+                return None;
+            }
+            let alpha = fade_alpha(status, now);
+            let base = if status.error {
+                ui.visuals().error_fg_color
+            } else {
+                ui.visuals().strong_text_color()
+            };
+            (alpha > 0.01).then(|| (status.text.as_str(), with_alpha(base, alpha)))
+        });
+        let notice = self
+            .image
+            .as_ref()
+            .and_then(|image| image.notice.as_deref());
+        let config_warning = self.config_warning.as_deref();
+        if location_display.is_none()
+            && status_display.is_none()
+            && notice.is_none()
+            && config_warning.is_none()
+        {
+            return;
+        }
+        egui::Area::new(egui::Id::unique("peji_minimal_hints"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(12.0, -12.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    if let Some((text, color)) = location_display {
+                        ui.label(egui::RichText::new(text).color(color));
+                    }
+                    if let Some((status, color)) = status_display {
+                        ui.set_max_width(420.0);
+                        ui.label(egui::RichText::new(status).small().color(color));
+                    }
+                    if let Some(notice) = notice {
+                        ui.set_max_width(420.0);
+                        ui.label(egui::RichText::new(notice).color(ui.visuals().warn_fg_color));
+                    }
+                    if let Some(warning) = config_warning {
+                        ui.set_max_width(460.0);
+                        ui.label(
+                            egui::RichText::new(warning)
+                                .small()
+                                .color(ui.visuals().error_fg_color),
+                        );
+                    }
+                });
+            });
+    }
+}
+
+fn toolbar_icon_button(
+    ui: &mut egui::Ui,
+    icon: ToolbarIcon,
+    selected: bool,
+    theme_color: ThemeColor,
+    accent: egui::Color32,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(32.0, 28.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let radius = egui::CornerRadius::same(6);
+        if selected {
+            painter.rect_filled(rect, radius, accent);
+        } else if response.hovered() {
+            painter.rect_filled(
+                rect,
+                radius,
+                accent_overlay_color(theme_color, 38),
+            );
+            painter.rect_stroke(
+                rect,
+                radius,
+                egui::Stroke::new(1.0, accent),
+                egui::StrokeKind::Inside,
+            );
+        } else if response.has_focus() {
+            painter.rect_stroke(
+                rect,
+                radius,
+                egui::Stroke::new(1.0, accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let icon_color = if selected {
+            contrast_text_color(theme_color)
+        } else {
+            ui.visuals().text_color()
+        };
+        paint_toolbar_icon(ui.painter(), rect, icon, icon_color);
+    }
+    response.on_hover_text(tooltip)
+}
+
+fn paint_toolbar_icon(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    icon: ToolbarIcon,
+    color: egui::Color32,
+) {
+    let center = rect.center();
+    let stroke = egui::Stroke::new(1.7, color);
+    let line = |from: (f32, f32), to: (f32, f32)| {
+        painter.line_segment(
+            [
+                center + egui::vec2(from.0, from.1),
+                center + egui::vec2(to.0, to.1),
+            ],
+            stroke,
+        );
+    };
+    let polyline = |points: &[(f32, f32)]| {
+        let points: Vec<egui::Pos2> = points
+            .iter()
+            .map(|(x, y)| center + egui::vec2(*x, *y))
+            .collect();
+        painter.add(egui::Shape::line(points, stroke));
+    };
+    match icon {
+        ToolbarIcon::OpenFile => {
+            polyline(&[
+                (-8.0, -6.0),
+                (-3.0, -6.0),
+                (-1.0, -3.0),
+                (8.0, -3.0),
+                (8.0, 6.0),
+                (-8.0, 6.0),
+                (-8.0, -6.0),
+            ]);
+            line((0.0, -1.0), (0.0, 4.0));
+            line((-2.5, 1.5), (0.0, 4.0));
+            line((2.5, 1.5), (0.0, 4.0));
+        }
+        ToolbarIcon::PrevFile => {
+            line((6.0, 0.0), (-6.0, 0.0));
+            line((-2.0, -5.0), (-7.0, 0.0));
+            line((-2.0, 5.0), (-7.0, 0.0));
+        }
+        ToolbarIcon::NextFile => {
+            line((-6.0, 0.0), (6.0, 0.0));
+            line((2.0, -5.0), (7.0, 0.0));
+            line((2.0, 5.0), (7.0, 0.0));
+        }
+        ToolbarIcon::ZoomIn | ToolbarIcon::ZoomOut => {
+            painter.circle_stroke(center + egui::vec2(-2.0, -2.0), 5.2, stroke);
+            line((1.8, 1.8), (7.5, 7.5));
+            line((-5.5, -2.0), (1.5, -2.0));
+            if icon == ToolbarIcon::ZoomIn {
+                line((-2.0, -5.5), (-2.0, 1.5));
+            }
+        }
+        ToolbarIcon::FitToWindow => {
+            for (x, y, dx, dy) in [
+                (-7.0, -7.0, 4.0, 0.0),
+                (-7.0, -7.0, 0.0, 4.0),
+                (7.0, -7.0, -4.0, 0.0),
+                (7.0, -7.0, 0.0, 4.0),
+                (-7.0, 7.0, 4.0, 0.0),
+                (-7.0, 7.0, 0.0, -4.0),
+                (7.0, 7.0, -4.0, 0.0),
+                (7.0, 7.0, 0.0, -4.0),
+            ] {
+                line((x, y), (x + dx, y + dy));
+            }
+        }
+        ToolbarIcon::ActualSize => {
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                "1:1",
+                egui::FontId::proportional(10.0),
+                color,
+            );
+        }
+        ToolbarIcon::Rotate => {
+            let mut points = Vec::new();
+            let start = -0.8_f32;
+            let end = 4.6_f32;
+            let steps = 18;
+            for index in 0..=steps {
+                let t = index as f32 / steps as f32;
+                let angle = start + (end - start) * t;
+                points.push(center + egui::vec2(angle.cos() * 6.2, angle.sin() * 6.2));
+            }
+            painter.add(egui::Shape::line(points, stroke));
+            let tip = center + egui::vec2(end.cos() * 6.2, end.sin() * 6.2);
+            let tangent = egui::vec2(-end.sin(), end.cos());
+            let normal = egui::vec2(end.cos(), end.sin());
+            painter.line_segment([tip, tip - tangent * 3.4 + normal * 2.4], stroke);
+            painter.line_segment([tip, tip - tangent * 3.4 - normal * 2.4], stroke);
+        }
+        ToolbarIcon::Ocr => {
+            for (x0, y0, x1, y1) in [
+                (-8.0, -4.0, -8.0, -7.0),
+                (-8.0, -7.0, -5.0, -7.0),
+                (8.0, -4.0, 8.0, -7.0),
+                (8.0, -7.0, 5.0, -7.0),
+                (-8.0, 4.0, -8.0, 7.0),
+                (-8.0, 7.0, -5.0, 7.0),
+                (8.0, 4.0, 8.0, 7.0),
+                (8.0, 7.0, 5.0, 7.0),
+            ] {
+                line((x0, y0), (x1, y1));
+            }
+            painter.text(
+                center,
+                egui::Align2::CENTER_CENTER,
+                "T",
+                egui::FontId::proportional(11.0),
+                color,
+            );
+        }
+        ToolbarIcon::Metadata => {
+            painter.circle_stroke(center, 7.0, stroke);
+            line((0.0, -3.5), (0.0, -2.6));
+            line((0.0, -0.6), (0.0, 3.8));
+        }
+        ToolbarIcon::Settings => {
+            painter.circle_stroke(center, 2.8, stroke);
+            for index in 0..8 {
+                let angle = index as f32 * std::f32::consts::TAU / 8.0;
+                let direction = egui::vec2(angle.cos(), angle.sin());
+                painter.line_segment(
+                    [center + direction * 4.6, center + direction * 7.0],
+                    stroke,
+                );
+            }
+        }
     }
 }
 
@@ -3895,14 +4908,26 @@ fn to_color_image(decoded: &DecodedImage) -> egui::ColorImage {
 impl eframe::App for PejiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_frame_at);
+        self.last_frame_at = now;
         if let Some(status) = &self.status {
-            let now = Instant::now();
             if now >= status.expires_at {
                 self.status = None;
             } else if now < status.fade_start {
                 ctx.request_repaint_after(status.fade_start - now);
             } else {
                 let remaining = status.expires_at - now;
+                ctx.request_repaint_after(remaining.min(Duration::from_millis(50)));
+            }
+        }
+        if let Some(hint) = &self.location_hint {
+            if now >= hint.expires_at {
+                self.location_hint = None;
+            } else if now < hint.fade_start {
+                ctx.request_repaint_after(hint.fade_start - now);
+            } else {
+                let remaining = hint.expires_at - now;
                 ctx.request_repaint_after(remaining.min(Duration::from_millis(50)));
             }
         }
@@ -3921,16 +4946,25 @@ impl eframe::App for PejiApp {
         if self.settings_open {
             self.command_bar.close();
             self.process_settings_events(ui);
+        } else if !self.command_bar.open {
+            self.handle_shortcuts(ui);
+        }
+
+        if self.toolbar_mode.is_toolbar() {
+            self.draw_top_toolbar(ui);
+            self.draw_status_bar(ui);
         } else {
-            if self.command_bar.open {
-                self.draw_command_bar(ui);
-            }
-            if !self.command_bar.open {
-                self.handle_shortcuts(ui);
-            }
+            self.update_minimal_reveal(&ctx, dt);
+        }
+        if self.command_bar.open {
+            self.draw_command_bar(ui);
         }
 
         self.draw_central_panel(ui);
+        if self.toolbar_mode.is_minimal() {
+            self.draw_minimal_edge_toolbar(ui);
+            self.draw_minimal_overlays(ui);
+        }
         self.draw_metadata_panel(ui);
         self.draw_help_panel(ui);
         self.draw_settings(ui);
@@ -3976,6 +5010,7 @@ fn draw_drag_box(
     origin: egui::Pos2,
     doc_to_view: DocToViewMatrix,
     rect: DocRect,
+    accent: egui::Color32,
 ) {
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return;
@@ -3993,10 +5028,11 @@ fn draw_drag_box(
             origin + egui::vec2(view_point.x as f32, view_point.y as f32)
         })
         .collect();
+    let fill = egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 32);
     ui.painter().add(egui::Shape::convex_polygon(
         points,
-        egui::Color32::from_rgba_unmultiplied(64, 132, 244, 32),
-        egui::Stroke::new(1.5, egui::Color32::from_rgb(64, 132, 244)),
+        fill,
+        egui::Stroke::new(1.5, accent),
     ));
 }
 
@@ -4017,8 +5053,8 @@ fn draw_selection_overlay(
     origin: egui::Pos2,
     doc_to_view: DocToViewMatrix,
     boxes: &[DocRect],
+    highlight: egui::Color32,
 ) {
-    let highlight = egui::Color32::from_rgba_unmultiplied(64, 132, 244, 96);
     for rect in boxes {
         let corners = [
             DocPoint::new(rect.x, rect.y),
@@ -4099,5 +5135,26 @@ mod command_bar_tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         }));
+    }
+
+    #[test]
+    fn embedded_logo_rasterizes_to_window_icon_and_about_texture() {
+        let decoded = rasterize_embedded_logo(64).expect("embedded logo must rasterize");
+        assert_eq!((decoded.width, decoded.height), (64, 64));
+        assert_eq!(decoded.rgba.len(), 64 * 64 * 4);
+        assert!(decoded.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
+        let icon = load_window_icon().expect("window icon must build");
+        assert_eq!((icon.width, icon.height), (128, 128));
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+    }
+
+    #[test]
+    fn alt_key_chord_detection_uses_tracker() {
+        let mut tracker = ModifierTapTracker::new();
+        tracker.key_down();
+        assert!(tracker.key_up());
+        tracker.key_down();
+        tracker.other_input();
+        assert!(!tracker.key_up());
     }
 }

@@ -274,6 +274,42 @@ fn cached_system_cjk_font() -> Option<Arc<SystemFont>> {
         .clone()
 }
 
+/// Rasterize embedded SVG bytes (such as the bundled logo/icon) to a fixed
+/// pixel size. Used for the window icon and the About panel without touching
+/// the filesystem at runtime.
+pub fn rasterize_svg_bytes(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<DecodedImage, SvgError> {
+    if width == 0 || height == 0 {
+        return Err(SvgError::Render {
+            reason: format!("invalid target size {width} x {height}"),
+        });
+    }
+    let tree = parse_svg_data(bytes, None)?;
+    let tree_size = tree.size();
+    if tree_size.width() <= 0.0 || tree_size.height() <= 0.0 {
+        return Err(SvgError::Invalid {
+            path: None,
+            reason: "invalid SVG size".to_string(),
+        });
+    }
+    let mut pixmap =
+        tiny_skia::Pixmap::new(width, height).ok_or_else(|| SvgError::Render {
+            reason: format!("could not allocate {width} x {height} pixel buffer"),
+        })?;
+    let scale_x = width as f32 / tree_size.width();
+    let scale_y = height as f32 / tree_size.height();
+    let transform = tiny_skia::Transform::from_scale(scale_x, scale_y);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba: pixmap.take_demultiplied(),
+    })
+}
+
 /// Rasterize an already parsed SVG document at `desired_scale` pixels per doc unit.
 pub fn render_svg_document(
     document: &SvgDocument,
@@ -462,6 +498,16 @@ mod tests {
             u64::from(render.image.width) * u64::from(render.image.height) * 4
         });
         assert!(render.notice.is_some());
+    }
+
+    #[test]
+    fn rasterizes_embedded_svg_bytes_to_requested_size() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10" viewBox="0 0 20 10"><rect width="20" height="10" fill="#2096A5"/></svg>"##;
+        let image = rasterize_svg_bytes(svg, 64, 64).expect("embedded SVG should rasterize");
+        assert_eq!((image.width, image.height), (64, 64));
+        assert_eq!(image.rgba.len(), 64 * 64 * 4);
+        assert!(image.rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] > 0));
+        assert!(rasterize_svg_bytes(svg, 0, 64).is_err());
     }
 
     #[test]
