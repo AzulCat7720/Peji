@@ -1,7 +1,10 @@
 mod fonts;
 mod image_source;
+mod pdf_source;
 mod platform;
+mod render_plan;
 mod svg_source;
+mod tool_resolver;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,13 +14,16 @@ use std::time::{Duration, Instant};
 use core_types::{Command, DocPoint, DocSize, DocToViewMatrix, ViewPoint};
 use eframe::egui;
 use image_source::{DecodedImage, load_raster};
-use peji_core::{Playlist, Viewport, parse_command};
+use pdf_source::{
+    INITIAL_PDF_SCALE, PdfSource, is_pdf_path, load_pdf_document, render_pdf_page,
+};
+use peji_core::{PageCursor, Playlist, Viewport, parse_command};
+use render_plan::plan_render;
 use svg_source::{
-    INITIAL_SVG_SCALE, SvgDocument, is_svg_path, load_svg_document, plan_svg_render,
-    render_svg_document,
+    INITIAL_SVG_SCALE, SvgDocument, is_svg_path, load_svg_document, render_svg_document,
 };
 
-const COMMAND_HINT: &str = "next | prev | zoom <factor> | fit | rot | quit";
+const COMMAND_HINT: &str = "next | prev | zoom <factor> | page <number> | fit | rot | quit";
 
 /// The command bar opens on the typed `/` character, not on a physical key.
 ///
@@ -27,9 +33,10 @@ fn is_command_bar_trigger_event(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Text(text) if text == "/")
 }
 
-/// Wait until zoom input settles before re-rasterizing an SVG. The timer is
-/// driven by `request_repaint_after`, so the app stays idle when not zooming.
-const SVG_RERENDER_DEBOUNCE: Duration = Duration::from_millis(180);
+/// Wait until zoom input settles before re-rasterizing an SVG or PDF page. The
+/// timer is driven by `request_repaint_after`, so the app stays idle when not
+/// zooming.
+const RERENDER_DEBOUNCE: Duration = Duration::from_millis(180);
 
 fn main() -> eframe::Result {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
@@ -78,7 +85,9 @@ struct LoadedImage {
     pixel_height: u32,
     /// Present for SVG documents so they can be re-rasterized on zoom.
     svg: Option<Arc<SvgDocument>>,
-    /// Friendly notice such as the SVG pixel-limit warning.
+    /// Present for PDF documents so pages can be re-rendered on zoom/page change.
+    pdf: Option<Arc<PdfSource>>,
+    /// Friendly notice such as a pixel-limit warning.
     notice: Option<String>,
 }
 
@@ -87,11 +96,14 @@ enum JobOutcome {
         image: DecodedImage,
         size: DocSize,
         svg: Option<Arc<SvgDocument>>,
+        pdf: Option<Arc<PdfSource>>,
         notice: Option<String>,
     },
     Rerender {
         image: DecodedImage,
+        size: DocSize,
         notice: Option<String>,
+        reset_viewport: bool,
     },
 }
 
@@ -150,10 +162,41 @@ impl ImageLoader {
         let repaint_ctx = ctx.clone();
 
         std::thread::spawn(move || {
+            let size = document.size();
             let outcome = render_svg_document(&document, scale)
                 .map(|render| JobOutcome::Rerender {
                     image: render.image,
+                    size,
                     notice: render.notice,
+                    reset_viewport: false,
+                })
+                .map_err(|error| error.to_string());
+            let _ = sender.send(LoadResult { id, path, outcome });
+            repaint_ctx.request_repaint();
+        });
+        id
+    }
+
+    fn request_pdf_render(
+        &mut self,
+        path: PathBuf,
+        source: Arc<PdfSource>,
+        page: usize,
+        scale: f64,
+        reset_viewport: bool,
+        ctx: &egui::Context,
+    ) -> u64 {
+        let id = self.next_id();
+        let sender = self.sender.clone();
+        let repaint_ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let outcome = render_pdf_page(&source, page, scale)
+                .map(|render| JobOutcome::Rerender {
+                    image: render.image,
+                    size: render.size,
+                    notice: render.notice,
+                    reset_viewport,
                 })
                 .map_err(|error| error.to_string());
             let _ = sender.send(LoadResult { id, path, outcome });
@@ -176,6 +219,17 @@ fn load_document(path: &Path) -> Result<JobOutcome, String> {
             image: render.image,
             size,
             svg: Some(document),
+            pdf: None,
+            notice: render.notice,
+        })
+    } else if is_pdf_path(path) {
+        let (source, render) =
+            load_pdf_document(path, INITIAL_PDF_SCALE).map_err(|error| error.to_string())?;
+        Ok(JobOutcome::Document {
+            image: render.image,
+            size: render.size,
+            svg: None,
+            pdf: Some(source),
             notice: render.notice,
         })
     } else {
@@ -185,6 +239,7 @@ fn load_document(path: &Path) -> Result<JobOutcome, String> {
             image,
             size,
             svg: None,
+            pdf: None,
             notice: None,
         })
     }
@@ -200,8 +255,10 @@ struct PejiApp {
     pending_commands: Vec<Command>,
     pending_document_id: Option<u64>,
     pending_rerender_id: Option<u64>,
-    last_svg_zoom_scale: Option<f64>,
-    svg_rerender_due: Option<Instant>,
+    page_change_pending: bool,
+    pdf_page: Option<PageCursor>,
+    last_rerender_scale: Option<f64>,
+    rerender_due: Option<Instant>,
 }
 
 impl PejiApp {
@@ -228,8 +285,10 @@ impl PejiApp {
             pending_commands: Vec::new(),
             pending_document_id,
             pending_rerender_id: None,
-            last_svg_zoom_scale: None,
-            svg_rerender_due: None,
+            page_change_pending: false,
+            pdf_page: None,
+            last_rerender_scale: None,
+            rerender_due: None,
         }
     }
 
@@ -251,8 +310,12 @@ impl PejiApp {
                 image,
                 size,
                 svg,
+                pdf,
                 notice,
             }) => {
+                let page_cursor = pdf
+                    .as_ref()
+                    .and_then(|source| PageCursor::new(source.page_count()));
                 let color_image = to_color_image(&image);
                 let name = format!("peji-image-{}-{}", result.id, result.path.to_string_lossy());
                 let texture = ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR);
@@ -262,44 +325,76 @@ impl PejiApp {
                     pixel_width: image.width,
                     pixel_height: image.height,
                     svg,
+                    pdf,
                     notice,
                 });
+                self.pdf_page = page_cursor;
                 self.viewport = None;
                 self.error = None;
                 self.pending_rerender_id = None;
-                self.last_svg_zoom_scale = None;
-                self.svg_rerender_due = None;
+                self.page_change_pending = false;
+                self.last_rerender_scale = None;
+                self.rerender_due = None;
             }
             Ok(JobOutcome::Rerender { .. }) => {}
             Err(message) => {
                 self.image = None;
                 self.viewport = None;
                 self.error = Some(message);
+                self.pdf_page = None;
                 self.pending_rerender_id = None;
-                self.last_svg_zoom_scale = None;
-                self.svg_rerender_due = None;
+                self.page_change_pending = false;
+                self.last_rerender_scale = None;
+                self.rerender_due = None;
             }
         }
     }
 
     fn accept_rerender_result(&mut self, result: LoadResult, ctx: &egui::Context) {
         match result.outcome {
-            Ok(JobOutcome::Rerender { image, notice }) => {
-                if let Some(loaded) = self.image.as_mut().filter(|loaded| loaded.svg.is_some()) {
+            Ok(JobOutcome::Rerender {
+                image,
+                size,
+                notice,
+                reset_viewport,
+            }) => {
+                let mut reset = false;
+                if let Some(loaded) = self
+                    .image
+                    .as_mut()
+                    .filter(|loaded| loaded.svg.is_some() || loaded.pdf.is_some())
+                {
                     let color_image = to_color_image(&image);
-                    let name = format!("peji-svg-{}-{}x{}", result.id, image.width, image.height);
+                    let name = format!(
+                        "peji-render-{}-{}x{}",
+                        result.id, image.width, image.height
+                    );
                     let texture = ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR);
                     loaded.texture = texture;
+                    loaded.size = size;
                     loaded.pixel_width = image.width;
                     loaded.pixel_height = image.height;
                     loaded.notice = notice;
+                    reset = reset_viewport;
+                }
+                self.page_change_pending = false;
+                if reset {
+                    self.viewport = None;
+                    self.last_rerender_scale = None;
+                    self.rerender_due = None;
                 }
             }
             Ok(JobOutcome::Document { .. }) => {}
             Err(message) => {
-                if let Some(loaded) = self.image.as_mut().filter(|loaded| loaded.svg.is_some()) {
-                    loaded.notice = Some(format!("SVG re-render failed: {message}"));
+                if let Some(loaded) = self
+                    .image
+                    .as_mut()
+                    .filter(|loaded| loaded.svg.is_some() || loaded.pdf.is_some())
+                {
+                    let kind = if loaded.pdf.is_some() { "PDF" } else { "SVG" };
+                    loaded.notice = Some(format!("{kind} re-render failed: {message}"));
                 }
+                self.page_change_pending = false;
             }
         }
     }
@@ -308,15 +403,17 @@ impl PejiApp {
         self.image = None;
         self.viewport = None;
         self.error = None;
+        self.pdf_page = None;
         self.pending_rerender_id = None;
-        self.last_svg_zoom_scale = None;
-        self.svg_rerender_due = None;
+        self.page_change_pending = false;
+        self.last_rerender_scale = None;
+        self.rerender_due = None;
         if let Some(path) = self.playlist.current_path().map(Path::to_path_buf) {
             self.pending_document_id = Some(self.loader.request_document(path, ctx));
         }
     }
 
-    /// Re-rasterize the current SVG after zoom input settles.
+    /// Re-rasterize an SVG or PDF page after zoom input settles.
     ///
     /// Strategy: render at `max(1, viewport_scale * pixels_per_point)` device
     /// pixels per `DocSpace` unit, which keeps the texture at least 1:1 when
@@ -324,17 +421,23 @@ impl PejiApp {
     /// that target changes we reset a short debounce timer; zooming/panning
     /// keeps the old texture sharp enough for immediate feedback, and once the
     /// timer fires we spawn a background render only if the target contains
-    /// more pixels than the texture currently on screen. Results carry job ids
-    /// so stale renders finishing after a newer request are discarded.
-    fn update_svg_rerender(&mut self, ctx: &egui::Context, doc_size: DocSize) {
+    /// more pixels than the texture currently on screen. Both SVG and PDF use
+    /// the shared pixel budget in `render_plan`, and results carry job ids so
+    /// stale renders finishing after a newer request are discarded.
+    fn update_rerender(&mut self, ctx: &egui::Context, doc_size: DocSize) {
+        if self.page_change_pending {
+            return;
+        }
         let Some(image) = self.image.as_ref() else {
             return;
         };
-        let Some(document) = image.svg.clone() else {
-            self.last_svg_zoom_scale = None;
-            self.svg_rerender_due = None;
+        let svg = image.svg.clone();
+        let pdf = image.pdf.clone();
+        if svg.is_none() && pdf.is_none() {
+            self.last_rerender_scale = None;
+            self.rerender_due = None;
             return;
-        };
+        }
         let current_width = image.pixel_width;
         let current_height = image.pixel_height;
         let Some(viewport) = self.viewport else {
@@ -343,19 +446,19 @@ impl PejiApp {
 
         let pixels_per_point = f64::from(ctx.pixels_per_point());
         let effective_scale = (viewport.scale() * pixels_per_point).max(1.0);
-        let Ok(plan) = plan_svg_render(doc_size, effective_scale) else {
+        let Ok(plan) = plan_render(doc_size, effective_scale) else {
             return;
         };
         let current_pixels = u64::from(current_width) * u64::from(current_height);
         let target_pixels = u64::from(plan.width) * u64::from(plan.height);
         let needs_upgrade = target_pixels > current_pixels;
 
-        if self.last_svg_zoom_scale != Some(effective_scale) {
-            self.last_svg_zoom_scale = Some(effective_scale);
-            self.svg_rerender_due = needs_upgrade.then(|| Instant::now() + SVG_RERENDER_DEBOUNCE);
+        if self.last_rerender_scale != Some(effective_scale) {
+            self.last_rerender_scale = Some(effective_scale);
+            self.rerender_due = needs_upgrade.then(|| Instant::now() + RERENDER_DEBOUNCE);
         }
 
-        let Some(due) = self.svg_rerender_due else {
+        let Some(due) = self.rerender_due else {
             return;
         };
         let now = Instant::now();
@@ -363,7 +466,7 @@ impl PejiApp {
             ctx.request_repaint_after(due - now);
             return;
         }
-        self.svg_rerender_due = None;
+        self.rerender_due = None;
         if !needs_upgrade {
             return;
         }
@@ -373,10 +476,83 @@ impl PejiApp {
             .current_path()
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        let id = self
-            .loader
-            .request_svg_rerender(path, document, effective_scale, ctx);
+        let id = if let Some(document) = svg {
+            self.loader
+                .request_svg_rerender(path, document, effective_scale, ctx)
+        } else if let Some(source) = pdf {
+            let page = self
+                .pdf_page
+                .map(|cursor| cursor.current_page())
+                .unwrap_or(1);
+            self.loader
+                .request_pdf_render(path, source, page, effective_scale, false, ctx)
+        } else {
+            return;
+        };
         self.pending_rerender_id = Some(id);
+    }
+
+    fn request_current_pdf_page(&mut self, ctx: &egui::Context) {
+        let Some(source) = self.image.as_ref().and_then(|image| image.pdf.clone()) else {
+            return;
+        };
+        let page = self
+            .pdf_page
+            .map(|cursor| cursor.current_page())
+            .unwrap_or(1);
+        let path = self
+            .playlist
+            .current_path()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let id = self.loader.request_pdf_render(
+            path,
+            source,
+            page,
+            INITIAL_PDF_SCALE,
+            true,
+            ctx,
+        );
+        self.pending_rerender_id = Some(id);
+        self.page_change_pending = true;
+        self.last_rerender_scale = None;
+        self.rerender_due = None;
+    }
+
+    fn advance_page_or_file(&mut self, forward: bool, ctx: &egui::Context) {
+        let mut moved_page = false;
+        if let Some(cursor) = self.pdf_page.as_mut()
+            && cursor.is_multipage()
+            && (if forward {
+                cursor.next_page()
+            } else {
+                cursor.previous_page()
+            })
+        {
+            moved_page = true;
+        }
+        if moved_page {
+            self.request_current_pdf_page(ctx);
+            return;
+        }
+        let moved_file = if forward {
+            self.playlist.next_image()
+        } else {
+            self.playlist.previous_image()
+        };
+        if moved_file {
+            self.load_current(ctx);
+        }
+    }
+
+    fn go_to_pdf_page(&mut self, page: usize, ctx: &egui::Context) {
+        let changed = self
+            .pdf_page
+            .as_mut()
+            .is_some_and(|cursor| cursor.go_to(page));
+        if changed {
+            self.request_current_pdf_page(ctx);
+        }
     }
 
     fn apply_command(&mut self, command: Command, view_size: DocSize, ctx: &egui::Context) {
@@ -394,6 +570,9 @@ impl PejiApp {
                     self.load_current(ctx);
                 }
             }
+            Command::NextPage => self.advance_page_or_file(true, ctx),
+            Command::PreviousPage => self.advance_page_or_file(false, ctx),
+            Command::GoToPage { page } => self.go_to_pdf_page(page, ctx),
             Command::Zoom { .. }
             | Command::ActualSize
             | Command::ZoomTo { .. }
@@ -475,11 +654,14 @@ impl PejiApp {
             if input.key_pressed(egui::Key::R) {
                 commands.push(Command::Rotate { degrees: 90.0 });
             }
-            if input.key_pressed(egui::Key::ArrowRight) || input.key_pressed(egui::Key::Space) {
-                commands.push(Command::Next);
+            if input.key_pressed(egui::Key::ArrowRight)
+                || input.key_pressed(egui::Key::Space)
+                || input.key_pressed(egui::Key::PageDown)
+            {
+                commands.push(Command::NextPage);
             }
-            if input.key_pressed(egui::Key::ArrowLeft) {
-                commands.push(Command::Previous);
+            if input.key_pressed(egui::Key::ArrowLeft) || input.key_pressed(egui::Key::PageUp) {
+                commands.push(Command::PreviousPage);
             }
         });
         self.pending_commands.extend(commands);
@@ -571,7 +753,7 @@ impl PejiApp {
                     viewport.fit(size, view_size);
                     self.viewport = Some(viewport);
                 }
-                self.update_svg_rerender(ui.ctx(), size);
+                self.update_rerender(ui.ctx(), size);
             }
 
             if let Some(image) = &self.image {
@@ -593,10 +775,10 @@ impl PejiApp {
                     );
                 }
             } else if let Some(message) = &self.error {
+                let color = ui.visuals().error_fg_color;
                 ui.centered_and_justified(|ui| {
-                    ui.label(
-                        egui::RichText::new(message.as_str())
-                            .color(ui.visuals().error_fg_color),
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(message.as_str()).color(color)).wrap(),
                     );
                 });
             } else if self.playlist.is_empty() {
@@ -627,6 +809,9 @@ impl PejiApp {
             .image
             .as_ref()
             .and_then(|image| image.notice.as_deref());
+        let page_label = self
+            .pdf_page
+            .map(|cursor| format!("Page {} / {}", cursor.current_page(), cursor.total()));
 
         egui::Area::new(egui::Id::unique("peji_location"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
@@ -634,6 +819,9 @@ impl PejiApp {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.label(format!("{index} / {total}"));
                     ui.label(file_name);
+                    if let Some(page_label) = page_label {
+                        ui.label(page_label);
+                    }
                     if let Some(notice) = notice {
                         ui.set_max_width(360.0);
                         ui.label(egui::RichText::new(notice).color(ui.visuals().warn_fg_color));

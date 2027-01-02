@@ -290,7 +290,12 @@ impl Viewport {
             Command::FitToWindow => self.fit(doc_size, view_size),
             Command::Rotate { degrees } => self.rotate(degrees),
             Command::Pan { dx, dy } => self.pan_by(dx, dy),
-            Command::Previous | Command::Next | Command::Quit => false,
+            Command::Previous
+            | Command::Next
+            | Command::NextPage
+            | Command::PreviousPage
+            | Command::GoToPage { .. }
+            | Command::Quit => false,
         }
     }
 

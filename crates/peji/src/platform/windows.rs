@@ -28,3 +28,16 @@ pub(crate) fn load_system_cjk_font() -> Option<SystemFont> {
     }
     None
 }
+
+/// System library search directories for finding an installed `pdfium.dll`.
+pub(crate) fn pdfium_system_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(value) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&value));
+    }
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("C:\\Windows"));
+    dirs.push(system_root.join("System32"));
+    dirs
+}

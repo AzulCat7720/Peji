@@ -13,6 +13,7 @@ pub enum CommandParseError {
     UnknownCommand(String),
     MissingArgument(&'static str),
     InvalidZoomFactor(String),
+    InvalidPageNumber(String),
     UnexpectedArguments(String),
 }
 
@@ -24,6 +25,9 @@ impl fmt::Display for CommandParseError {
             Self::MissingArgument(usage) => write!(f, "missing argument, usage: {usage}"),
             Self::InvalidZoomFactor(value) => {
                 write!(f, "invalid zoom factor: {value} (expected a positive number)")
+            }
+            Self::InvalidPageNumber(value) => {
+                write!(f, "invalid page number: {value} (expected an integer)")
             }
             Self::UnexpectedArguments(name) => write!(f, "unexpected arguments for /{name}"),
         }
@@ -63,6 +67,7 @@ pub fn parse_command(input: &str) -> Result<Command, CommandParseError> {
             Ok(Command::Quit)
         }
         "zoom" => parse_zoom(&args),
+        "page" => parse_page(&args),
         _ => Err(CommandParseError::UnknownCommand(normalized)),
     }
 }
@@ -107,6 +112,21 @@ fn parse_zoom(args: &[&str]) -> Result<Command, CommandParseError> {
         .ok_or_else(|| CommandParseError::InvalidZoomFactor(raw.to_string()))?;
 
     Ok(Command::ZoomTo { scale })
+}
+
+fn parse_page(args: &[&str]) -> Result<Command, CommandParseError> {
+    if args.is_empty() {
+        return Err(CommandParseError::MissingArgument("/page <number>"));
+    }
+    if args.len() > 1 {
+        return Err(CommandParseError::UnexpectedArguments("page".to_string()));
+    }
+
+    let raw = args[0];
+    let page = raw
+        .parse::<usize>()
+        .map_err(|_| CommandParseError::InvalidPageNumber(raw.to_string()))?;
+    Ok(Command::GoToPage { page })
 }
 
 #[cfg(test)]
@@ -241,5 +261,39 @@ mod tests {
                 "input {input:?} should reject arguments"
             );
         }
+    }
+
+    #[test]
+    fn parses_page_with_integer_argument() {
+        assert_eq!(
+            parse_command("/page 2"),
+            Ok(Command::GoToPage { page: 2 })
+        );
+        assert_eq!(
+            parse_command("page 12"),
+            Ok(Command::GoToPage { page: 12 })
+        );
+        assert_eq!(
+            parse_command("/page 0"),
+            Ok(Command::GoToPage { page: 0 })
+        );
+        assert_eq!(
+            parse_command("/page"),
+            Err(CommandParseError::MissingArgument("/page <number>"))
+        );
+        for invalid in ["abc", "-1", "2.5", "1x"] {
+            let input = format!("/page {invalid}");
+            assert!(
+                matches!(
+                    parse_command(&input),
+                    Err(CommandParseError::InvalidPageNumber(_))
+                ),
+                "input {input:?} should fail with invalid page number"
+            );
+        }
+        assert_eq!(
+            parse_command("/page 2 3"),
+            Err(CommandParseError::UnexpectedArguments("page".to_string()))
+        );
     }
 }

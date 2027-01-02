@@ -8,9 +8,9 @@
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
 
-/// Extensions supported by the Tier 1 viewer (raster + static vector SVG/SVGZ),
-/// matched case-insensitively.
-pub const TIER1_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "svg", "svgz"];
+/// Extensions supported by the Tier 1 viewer (raster + static vector SVG/SVGZ
+/// + PDF), matched case-insensitively.
+pub const TIER1_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp", "svg", "svgz", "pdf"];
 
 /// Returns `true` when `path` has a Tier 1 extension, ignoring ASCII case.
 pub fn is_tier1_path(path: &Path) -> bool {
@@ -210,7 +210,7 @@ mod tests {
     fn filters_tier1_extensions_case_insensitively() {
         let entries = paths(&[
             "a.png", "b.PNG", "c.jpg", "d.JPEG", "e.webp", "f.WebP", "g.gif", "h.txt", "i.svg",
-            "j.SVGZ",
+            "j.SVGZ", "k.pdf", "l.PDF",
         ]);
         let playlist = Playlist::new(entries, Some(Path::new("a.png")));
         let names: Vec<String> = playlist
@@ -221,22 +221,25 @@ mod tests {
         assert_eq!(
             names,
             [
-                "a.png", "b.PNG", "c.jpg", "d.JPEG", "e.webp", "f.WebP", "i.svg", "j.SVGZ"
+                "a.png", "b.PNG", "c.jpg", "d.JPEG", "e.webp", "f.WebP", "i.svg", "j.SVGZ",
+                "k.pdf", "l.PDF"
             ]
         );
     }
 
     #[test]
-    fn navigates_to_svg_and_svgz_neighbors_in_same_directory() {
-        let entries = paths(&["a.png", "b.svg", "c.svgz", "d.jpg"]);
+    fn navigates_to_svg_svgz_and_pdf_neighbors_in_same_directory() {
+        let entries = paths(&["a.png", "b.svg", "c.svgz", "d.pdf", "e.jpg"]);
         let mut playlist = Playlist::new(entries, Some(Path::new("a.png")));
 
         assert!(playlist.next_image());
         assert_eq!(playlist.current_path(), Some(Path::new("b.svg")));
         assert!(playlist.next_image());
         assert_eq!(playlist.current_path(), Some(Path::new("c.svgz")));
+        assert!(playlist.next_image());
+        assert_eq!(playlist.current_path(), Some(Path::new("d.pdf")));
         assert!(playlist.previous_image());
-        assert_eq!(playlist.current_path(), Some(Path::new("b.svg")));
+        assert_eq!(playlist.current_path(), Some(Path::new("c.svgz")));
     }
 
     #[test]

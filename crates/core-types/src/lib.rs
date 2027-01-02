@@ -249,6 +249,17 @@ pub enum Command {
     },
     Previous,
     Next,
+    /// Advance to the next page in a multi-page document, or to the next
+    /// document when already at the last page / not a multi-page document.
+    NextPage,
+    /// Move to the previous page in a multi-page document, or to the previous
+    /// document when already at the first page / not a multi-page document.
+    PreviousPage,
+    /// Jump to an absolute 1-based page number. Backends clamp out-of-range
+    /// values to the valid page range.
+    GoToPage {
+        page: usize,
+    },
     Quit,
 }
 

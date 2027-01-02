@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{SystemFont, read_font_file};
 
@@ -45,4 +45,26 @@ pub(crate) fn load_system_cjk_font() -> Option<SystemFont> {
         }
     }
     None
+}
+
+/// System library search directories for finding an installed `libpdfium.so`.
+pub(crate) fn pdfium_system_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for variable in ["LD_LIBRARY_PATH", "PATH"] {
+        if let Some(value) = std::env::var_os(variable) {
+            dirs.extend(std::env::split_paths(&value));
+        }
+    }
+    for path in [
+        "/usr/local/lib",
+        "/usr/lib",
+        "/usr/lib64",
+        "/lib",
+        "/lib64",
+        "/usr/lib/x86_64-linux-gnu",
+        "/usr/lib/aarch64-linux-gnu",
+    ] {
+        dirs.push(PathBuf::from(path));
+    }
+    dirs
 }

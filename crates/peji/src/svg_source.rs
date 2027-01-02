@@ -6,7 +6,7 @@
 //!   resulting [`SvgDocument`] is kept behind an `Arc`. Its parsed `usvg::Tree`
 //!   can be moved to another worker thread for high-resolution re-rendering
 //!   without blocking the UI.
-//! * **Resolution strategy.** [`plan_svg_render`] converts a target scale
+//! * **Resolution strategy.** [`plan_render`] converts a target scale
 //!   (device pixels per `DocSpace` unit) into concrete raster dimensions. The
 //!   UI re-renders upward at the zoomed resolution after zoom input settles
 //!   (debounced), so zoomed vector edges stay sharp instead of magnifying a
@@ -28,13 +28,7 @@ use resvg::usvg;
 
 use crate::image_source::DecodedImage;
 use crate::platform::{self, SystemFont};
-
-/// Safety cap on the number of rasterized pixels for one SVG frame (64 MiB at
-/// RGBA8). A 1000x1000 document still re-renders at 400% (4000x4000) exactly.
-pub const MAX_SVG_RENDER_PIXELS: u64 = 16_000_000;
-
-/// Safety cap on either raster dimension, kept within common GPU texture limits.
-pub const MAX_SVG_DIMENSION: u32 = 8_192;
+use crate::render_plan::{RenderPlan, plan_render};
 
 /// Default initial rasterization scale: one device pixel per `DocSpace` unit.
 pub const INITIAL_SVG_SCALE: f64 = 1.0;
@@ -131,95 +125,20 @@ impl std::error::Error for SvgError {
     }
 }
 
-/// Concrete raster size and effective scale for one SVG render request.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct SvgRenderPlan {
-    pub width: u32,
-    pub height: u32,
-    pub scale: f64,
-    pub clamped: bool,
-}
-
-impl SvgRenderPlan {
-    /// Friendly UI notice when the pixel safety cap forced a smaller render.
-    pub fn notice(&self) -> Option<String> {
-        self.clamped.then(|| {
-            format!(
-                "SVG rendering capped at {} x {} px (safety limit: {} px per side, {:.0} MP total); fine detail may be reduced at this zoom.",
-                self.width,
-                self.height,
-                MAX_SVG_DIMENSION,
-                MAX_SVG_RENDER_PIXELS as f64 / 1_000_000.0
-            )
-        })
-    }
-}
-
-/// Convert a desired pixels-per-doc-unit scale into a bounded pixel size.
-///
-/// Requests that exceed [`MAX_SVG_RENDER_PIXELS`] or [`MAX_SVG_DIMENSION`] are
-/// scaled down proportionally instead of allocating an unbounded buffer.
-pub fn plan_svg_render(doc_size: DocSize, desired_scale: f64) -> Result<SvgRenderPlan, SvgError> {
-    if !doc_size.width.is_finite()
-        || !doc_size.height.is_finite()
-        || doc_size.width <= 0.0
-        || doc_size.height <= 0.0
-    {
-        return Err(SvgError::Invalid {
+/// Convert a desired pixels-per-doc-unit scale into a bounded SVG pixel size.
+pub fn plan_svg_render(doc_size: DocSize, desired_scale: f64) -> Result<RenderPlan, SvgError> {
+    plan_render(doc_size, desired_scale).map_err(|error| match error {
+        crate::render_plan::RenderPlanError::InvalidSize { width, height } => SvgError::Invalid {
             path: None,
-            reason: format!("invalid SVG size {} x {}", doc_size.width, doc_size.height),
-        });
-    }
-    if !desired_scale.is_finite() || desired_scale <= 0.0 {
-        return Err(SvgError::Render {
-            reason: format!("invalid render scale {desired_scale}"),
-        });
-    }
-
-    let area = doc_size.width * doc_size.height;
-    if !area.is_finite() || area <= 0.0 {
-        return Err(SvgError::Invalid {
+            reason: format!("invalid SVG size {width} x {height}"),
+        },
+        crate::render_plan::RenderPlanError::SizeTooLarge => SvgError::Invalid {
             path: None,
             reason: "SVG size is too large".to_string(),
-        });
-    }
-
-    let desired_width = doc_size.width * desired_scale;
-    let desired_height = doc_size.height * desired_scale;
-    let desired_pixels = desired_width.ceil() * desired_height.ceil();
-    let exceeds = !desired_pixels.is_finite()
-        || desired_pixels > MAX_SVG_RENDER_PIXELS as f64
-        || desired_width.ceil() > MAX_SVG_DIMENSION as f64
-        || desired_height.ceil() > MAX_SVG_DIMENSION as f64;
-
-    if !exceeds {
-        let width = desired_width.ceil().max(1.0) as u32;
-        let height = desired_height.ceil().max(1.0) as u32;
-        return Ok(SvgRenderPlan {
-            width,
-            height,
-            scale: desired_scale,
-            clamped: false,
-        });
-    }
-
-    let max_scale_by_pixels = (MAX_SVG_RENDER_PIXELS as f64 / area).sqrt();
-    let max_scale_by_dimension = MAX_SVG_DIMENSION as f64 / doc_size.width.max(doc_size.height);
-    let scale = desired_scale
-        .min(max_scale_by_pixels)
-        .min(max_scale_by_dimension);
-    let width = (doc_size.width * scale)
-        .floor()
-        .clamp(1.0, MAX_SVG_DIMENSION as f64) as u32;
-    let height = (doc_size.height * scale)
-        .floor()
-        .clamp(1.0, MAX_SVG_DIMENSION as f64) as u32;
-
-    Ok(SvgRenderPlan {
-        width,
-        height,
-        scale,
-        clamped: true,
+        },
+        crate::render_plan::RenderPlanError::InvalidScale(scale) => SvgError::Render {
+            reason: format!("invalid render scale {scale}"),
+        },
     })
 }
 
@@ -362,13 +281,14 @@ pub fn render_svg_document(
             height: plan.height,
             rgba: pixmap.take_demultiplied(),
         },
-        notice: plan.notice(),
+        notice: plan.notice("SVG"),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render_plan::{MAX_RENDER_DIMENSION, MAX_RENDER_PIXELS};
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -481,22 +401,24 @@ mod tests {
         let plan = plan_svg_render(DocSize::new(100_000.0, 100_000.0), 1.0)
             .expect("huge SVG size should still produce a plan");
         assert!(plan.clamped);
-        assert!(plan.width <= MAX_SVG_DIMENSION);
-        assert!(plan.height <= MAX_SVG_DIMENSION);
-        assert!(u64::from(plan.width) * u64::from(plan.height) <= MAX_SVG_RENDER_PIXELS);
-        let notice = plan.notice().expect("clamped plan should carry a notice");
+        assert!(plan.width <= MAX_RENDER_DIMENSION);
+        assert!(plan.height <= MAX_RENDER_DIMENSION);
+        assert!(u64::from(plan.width) * u64::from(plan.height) <= MAX_RENDER_PIXELS);
+        let notice = plan
+            .notice("SVG")
+            .expect("clamped plan should carry a notice");
         assert!(notice.contains("capped"));
 
         let zoomed = plan_svg_render(DocSize::new(1000.0, 1000.0), 1_000_000.0)
             .expect("extreme zoom should still produce a plan");
         assert!(zoomed.clamped);
-        assert!(u64::from(zoomed.width) * u64::from(zoomed.height) <= MAX_SVG_RENDER_PIXELS);
-        assert!(zoomed.notice().is_some());
+        assert!(u64::from(zoomed.width) * u64::from(zoomed.height) <= MAX_RENDER_PIXELS);
+        assert!(zoomed.notice("SVG").is_some());
 
         let normal = plan_svg_render(DocSize::new(100.0, 50.0), 2.0).expect("normal plan");
         assert!(!normal.clamped);
         assert_eq!((normal.width, normal.height), (200, 100));
-        assert!(normal.notice().is_none());
+        assert!(normal.notice("SVG").is_none());
 
         assert!(plan_svg_render(DocSize::new(0.0, 10.0), 1.0).is_err());
         assert!(plan_svg_render(DocSize::new(10.0, 10.0), 0.0).is_err());
@@ -512,10 +434,10 @@ mod tests {
 
         let render = render_svg_document(&document, 1_000_000.0)
             .expect("oversized scale should clamp instead of failing");
-        assert!(render.image.width <= MAX_SVG_DIMENSION);
-        assert!(render.image.height <= MAX_SVG_DIMENSION);
+        assert!(render.image.width <= MAX_RENDER_DIMENSION);
+        assert!(render.image.height <= MAX_RENDER_DIMENSION);
         assert!(
-            u64::from(render.image.width) * u64::from(render.image.height) <= MAX_SVG_RENDER_PIXELS
+            u64::from(render.image.width) * u64::from(render.image.height) <= MAX_RENDER_PIXELS
         );
         assert_eq!(render.image.rgba.len() as u64, {
             u64::from(render.image.width) * u64::from(render.image.height) * 4

@@ -32,6 +32,36 @@ pub(crate) fn load_system_cjk_font() -> Option<SystemFont> {
     None
 }
 
+/// Platform file name for the external PDFium dynamic library.
+#[cfg(target_os = "linux")]
+pub(crate) const PDFIUM_LIBRARY_FILENAME: &str = "libpdfium.so";
+
+#[cfg(target_os = "macos")]
+pub(crate) const PDFIUM_LIBRARY_FILENAME: &str = "libpdfium.dylib";
+
+#[cfg(target_os = "windows")]
+pub(crate) const PDFIUM_LIBRARY_FILENAME: &str = "pdfium.dll";
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub(crate) const PDFIUM_LIBRARY_FILENAME: &str = "pdfium";
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux::pdfium_system_search_dirs;
+
+#[cfg(target_os = "macos")]
+pub(crate) use macos::pdfium_system_search_dirs;
+
+#[cfg(target_os = "windows")]
+pub(crate) use windows::pdfium_system_search_dirs;
+
+/// Fallback system search directories for unsupported targets.
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+pub(crate) fn pdfium_system_search_dirs() -> Vec<std::path::PathBuf> {
+    std::env::var_os("PATH")
+        .map(|value| std::env::split_paths(&value).collect())
+        .unwrap_or_default()
+}
+
 /// Read one font candidate, skipping missing, empty, or obviously invalid files.
 fn read_font_file(path: &Path, index: u32) -> Option<SystemFont> {
     let bytes = std::fs::read(path).ok()?;
