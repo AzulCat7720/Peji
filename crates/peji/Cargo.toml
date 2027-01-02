@@ -21,3 +21,6 @@ pdfium-render = { version = "=0.9.8", default-features = false, features = ["pdf
 [dev-dependencies]
 # Used only by tests to synthesize gzip-compressed SVGZ fixtures.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# Deterministic embedded Latin font for SVG text extraction unit tests; no
+# system font installation is required on CI.
+epaint_default_fonts = "=0.38.1"

@@ -22,13 +22,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use core_types::DocSize;
+use core_types::{DocSize, TextSpan};
 use resvg::tiny_skia;
 use resvg::usvg;
 
 use crate::image_source::DecodedImage;
 use crate::platform::{self, SystemFont};
 use crate::render_plan::{RenderPlan, plan_render};
+use crate::svg_text::{SvgTextLayer, extract_svg_text};
 
 /// Default initial rasterization scale: one device pixel per `DocSpace` unit.
 pub const INITIAL_SVG_SCALE: f64 = 1.0;
@@ -46,12 +47,28 @@ pub fn is_svg_path(path: &Path) -> bool {
 pub struct SvgDocument {
     tree: Arc<usvg::Tree>,
     size: DocSize,
+    text_layer: SvgTextLayer,
 }
 
 impl SvgDocument {
     /// Logical document size in `DocSpace` (the SVG viewport size in px at 96 DPI).
     pub fn size(&self) -> DocSize {
         self.size
+    }
+
+    /// Selectable text spans extracted from the parsed layout in `DocSpace`.
+    pub fn text_spans(&self) -> &[TextSpan] {
+        &self.text_layer.spans
+    }
+
+    /// Whether the SVG contains any `<text>` element at all.
+    pub fn has_text_nodes(&self) -> bool {
+        self.text_layer.has_text_nodes
+    }
+
+    /// Whether some text was skipped because it is not reliably selectable.
+    pub fn has_unselectable_text(&self) -> bool {
+        self.text_layer.has_unselectable_text
     }
 }
 
@@ -179,9 +196,11 @@ pub fn load_svg_document(
         f64::from(tree.size().width()),
         f64::from(tree.size().height()),
     );
+    let text_layer = extract_svg_text(&tree);
     let document = Arc::new(SvgDocument {
         tree: Arc::new(tree),
         size,
+        text_layer,
     });
     let render = render_svg_document(&document, initial_scale)?;
     Ok((document, render))
@@ -451,5 +470,28 @@ mod tests {
         assert!(is_svg_path(Path::new("a.SVGZ")));
         assert!(!is_svg_path(Path::new("a.png")));
         assert!(!is_svg_path(Path::new("svg")));
+    }
+
+    #[test]
+    fn chinese_svg_text_is_selectable_without_inserting_spaces_when_font_available() {
+        if platform::load_system_cjk_font().is_none() {
+            return;
+        }
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="300" height="80">
+            <text x="10" y="40" font-size="24">你好世界</text>
+        </svg>"#;
+        let fixture = TempSvg::new("svg", svg.as_bytes());
+        let (document, _) = load_svg_document(fixture.path(), INITIAL_SVG_SCALE)
+            .expect("SVG with Chinese text should load");
+
+        assert!(document.has_text_nodes());
+        assert!(!document.text_spans().is_empty());
+        let mut selection = peji_core::TextSelection::new();
+        selection.set_spans(document.text_spans().to_vec());
+        selection.select_box(
+            core_types::DocPoint::new(-1000.0, -1000.0),
+            core_types::DocPoint::new(1000.0, 1000.0),
+        );
+        assert_eq!(selection.selected_text(), "你好世界");
     }
 }

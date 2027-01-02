@@ -4,6 +4,7 @@ mod pdf_source;
 mod platform;
 mod render_plan;
 mod svg_source;
+mod svg_text;
 mod tool_resolver;
 
 use std::path::{Path, PathBuf};
@@ -233,12 +234,13 @@ fn load_document(path: &Path) -> Result<JobOutcome, String> {
         let (document, render) =
             load_svg_document(path, INITIAL_SVG_SCALE).map_err(|error| error.to_string())?;
         let size = document.size();
+        let text_spans = document.text_spans().to_vec();
         Ok(JobOutcome::Document {
             image: render.image,
             size,
             svg: Some(document),
             pdf: None,
-            text_spans: Vec::new(),
+            text_spans,
             notice: render.notice,
         })
     } else if is_pdf_path(path) {
@@ -776,7 +778,10 @@ impl PejiApp {
                     viewport
                 });
                 let doc_to_view = viewport.output(size, view_size).doc_to_view;
-                let is_pdf = self.image.as_ref().is_some_and(|image| image.pdf.is_some());
+                let text_selectable = self
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.pdf.is_some() || image.svg.is_some());
 
                 let response = ui.interact(
                     view_rect,
@@ -798,7 +803,7 @@ impl PejiApp {
                     }
                 }
 
-                if is_pdf {
+                if text_selectable {
                     if response.drag_started_by(egui::PointerButton::Primary) {
                         let start = ui
                             .input(|input| input.pointer.press_origin())
@@ -890,14 +895,11 @@ impl PejiApp {
             }
 
             if selection_finished
-                && self.image.as_ref().is_some_and(|image| image.pdf.is_some())
                 && self.text_selection.selected_count() == 0
                 && !self.text_selection.has_text_layer()
+                && let Some(hint) = self.image.as_ref().and_then(empty_selection_hint)
             {
-                self.set_status(
-                    "No selectable text on this page (scanned PDF?); OCR support is planned.",
-                    ui.ctx(),
-                );
+                self.set_status(hint, ui.ctx());
             }
 
             if valid_view && let Some(size) = self.image.as_ref().map(|image| image.size) {
@@ -926,7 +928,7 @@ impl PejiApp {
                         output.doc_to_view,
                         output.draw_rect,
                     );
-                    if image.pdf.is_some() {
+                    if image.pdf.is_some() || image.svg.is_some() {
                         let boxes = self.text_selection.selected_boxes();
                         if !boxes.is_empty() {
                             draw_selection_overlay(
@@ -1052,6 +1054,25 @@ impl eframe::App for PejiApp {
 
         self.draw_central_panel(ui);
         self.draw_location_overlay(ui);
+    }
+}
+
+/// Status hint shown after an empty drag selection on a document that offers
+/// text selection. SVG graphics-only files get a different message from
+/// scanned PDFs so users know OCR is not the missing piece.
+fn empty_selection_hint(image: &LoadedImage) -> Option<&'static str> {
+    if image.pdf.is_some() {
+        return Some(
+            "No selectable text on this page (scanned PDF?); OCR support is planned.",
+        );
+    }
+    let svg = image.svg.as_ref()?;
+    if !svg.has_text_nodes() {
+        Some("No selectable text in this SVG (graphics-only file).")
+    } else if svg.has_unselectable_text() {
+        Some("This SVG's text layout is not selectable (textPath/stroke-only text).")
+    } else {
+        Some("No selectable text found in this SVG.")
     }
 }
 
