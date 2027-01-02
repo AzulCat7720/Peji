@@ -17,6 +17,8 @@ pub enum CommandParseError {
     InvalidPageNumber(String),
     InvalidMetaArgument(String),
     UnexpectedArguments(String),
+    InvalidArgument(String),
+    InvalidFileIndex(String),
 }
 
 impl fmt::Display for CommandParseError {
@@ -35,6 +37,10 @@ impl fmt::Display for CommandParseError {
                 write!(f, "invalid metadata argument: {reason}")
             }
             Self::UnexpectedArguments(name) => write!(f, "unexpected arguments for /{name}"),
+            Self::InvalidArgument(reason) => write!(f, "invalid argument: {reason}"),
+            Self::InvalidFileIndex(value) => {
+                write!(f, "invalid file index: {value} (expected a non-negative integer)")
+            }
         }
     }
 }
@@ -111,16 +117,39 @@ pub enum ConfigCommand {
     Reload,
 }
 
+/// `/help` command variants.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelpCommand {
+    /// `/help`: list every command with a one-line summary.
+    Overview,
+    /// `/help <command>`: usage and examples for one command.
+    Topic(String),
+}
+
+/// Shell-level navigation commands that need playlist/file-system context in
+/// the UI shell. They intentionally stay in `peji-core` without extending
+/// `core_types::Command`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NavigationCommand {
+    /// `/goto <index>`: jump to the 1-based file index in the current directory
+    /// (out-of-range values are clamped by `Playlist::go_to`).
+    GotoFile { index: usize },
+    /// `/open <path>`: open a specific file; quoted paths keep spaces.
+    Open { path: String },
+}
+
 /// Parsed `/` command-bar entry: either a core [`Command`], an OCR
-/// management [`OcrCommand`], a metadata panel [`MetaCommand`], or a config
-/// management [`ConfigCommand`]. OCR, metadata and config commands are handled
-/// separately by the UI shell and do not extend `core_types::Command`.
+/// management [`OcrCommand`], a metadata panel [`MetaCommand`], a config
+/// management [`ConfigCommand`], help output, or navigation. These commands
+/// are handled by the UI shell and do not extend `core_types::Command`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommandBarCommand {
     Core(Command),
     Ocr(OcrCommand),
     Meta(MetaCommand),
     Config(ConfigCommand),
+    Help(HelpCommand),
+    Navigation(NavigationCommand),
 }
 
 /// Parse one command-bar line into the appropriate command bus entry.
@@ -132,8 +161,65 @@ pub fn parse_command_bar(input: &str) -> Result<CommandBarCommand, CommandParseE
         parse_meta_command(input).map(CommandBarCommand::Meta)
     } else if name.eq_ignore_ascii_case("config") || name.eq_ignore_ascii_case("reload") {
         parse_config_command(input).map(CommandBarCommand::Config)
+    } else if name.eq_ignore_ascii_case("help") {
+        parse_help_command(input).map(CommandBarCommand::Help)
+    } else if name.eq_ignore_ascii_case("goto") || name.eq_ignore_ascii_case("open") {
+        parse_navigation_command(input).map(CommandBarCommand::Navigation)
     } else {
         parse_command(input).map(CommandBarCommand::Core)
+    }
+}
+
+/// Parse `/help` or `/help <command>`.
+pub fn parse_help_command(input: &str) -> Result<HelpCommand, CommandParseError> {
+    let (name, args) = split_command_line(input)?;
+    let normalized = name.to_ascii_lowercase();
+    if normalized != "help" {
+        return Err(CommandParseError::UnknownCommand(normalized));
+    }
+    match args.as_slice() {
+        [] => Ok(HelpCommand::Overview),
+        [topic] => Ok(HelpCommand::Topic(topic.clone())),
+        _ => Err(CommandParseError::UnexpectedArguments("help".to_string())),
+    }
+}
+
+/// Parse `/goto <index>` and `/open <path>` (quoted paths may contain spaces).
+pub fn parse_navigation_command(input: &str) -> Result<NavigationCommand, CommandParseError> {
+    let (name, args) = split_command_line(input)?;
+    let normalized = name.to_ascii_lowercase();
+    match normalized.as_str() {
+        "goto" => {
+            let raw = match args.as_slice() {
+                [] => return Err(CommandParseError::MissingArgument("/goto <index>")),
+                [raw] => raw,
+                _ => {
+                    return Err(CommandParseError::UnexpectedArguments("goto".to_string()));
+                }
+            };
+            let index = raw
+                .parse::<usize>()
+                .map_err(|_| CommandParseError::InvalidFileIndex(raw.clone()))?;
+            Ok(NavigationCommand::GotoFile { index })
+        }
+        "open" => {
+            let path = match args.as_slice() {
+                [] => return Err(CommandParseError::MissingArgument("/open <path>")),
+                [path] => path.trim(),
+                _ => {
+                    return Err(CommandParseError::UnexpectedArguments("open".to_string()));
+                }
+            };
+            if path.is_empty() {
+                return Err(CommandParseError::InvalidArgument(
+                    "/open path must not be empty".to_string(),
+                ));
+            }
+            Ok(NavigationCommand::Open {
+                path: path.to_string(),
+            })
+        }
+        other => Err(CommandParseError::UnknownCommand(other.to_string())),
     }
 }
 
@@ -508,7 +594,7 @@ pub fn parse_ocr_command(input: &str) -> Result<OcrCommand, CommandParseError> {
             match rest {
                 [] => Err(CommandParseError::MissingArgument("/ocr use <scheme>")),
                 [plan] => Ok(OcrCommand::Use {
-                    plan: (*plan).to_string(),
+                    plan: plan.clone(),
                 }),
                 _ => Err(CommandParseError::UnexpectedArguments("ocr use".to_string())),
             }
@@ -557,23 +643,71 @@ pub fn parse_command(input: &str) -> Result<Command, CommandParseError> {
     }
 }
 
-/// Split a command line into its command name and raw whitespace-separated arguments.
+/// Split a command line into its command name and arguments.
 ///
-/// A single leading `/` trigger is stripped before tokenization; arguments are
-/// kept intact so values like `/home/user/a.png` survive unchanged.
-fn split_command_line(input: &str) -> Result<(&str, Vec<&str>), CommandParseError> {
+/// A single leading `/` trigger is stripped before tokenization; slashes inside
+/// arguments such as `/home/user/a.png` survive unchanged. Double or single
+/// quotes group tokens containing spaces (e.g. `/open "my file.png"`).
+fn split_command_line(input: &str) -> Result<(String, Vec<String>), CommandParseError> {
     let trimmed = input.trim();
     let body = trimmed.strip_prefix('/').unwrap_or(trimmed).trim();
     if body.is_empty() {
         return Err(CommandParseError::Empty);
     }
 
-    let mut parts = body.split_whitespace();
-    let name = parts.next().ok_or(CommandParseError::Empty)?;
-    Ok((name, parts.collect()))
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = body.chars().peekable();
+    while let Some(character) = chars.next() {
+        match quote {
+            Some(active) => {
+                if character == active {
+                    quote = None;
+                } else if character == '\\'
+                    && active == '"'
+                    && matches!(chars.peek(), Some('"') | Some('\\'))
+                {
+                    if let Some(escaped) = chars.next() {
+                        current.push(escaped);
+                    }
+                } else {
+                    current.push(character);
+                }
+            }
+            None => {
+                if character == '"' || character == '\'' {
+                    quote = Some(character);
+                    in_token = true;
+                } else if character.is_whitespace() {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else {
+                    current.push(character);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err(CommandParseError::InvalidArgument(
+            "unterminated quote".to_string(),
+        ));
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return Err(CommandParseError::Empty);
+    }
+    let name = tokens.remove(0);
+    Ok((name, tokens))
 }
 
-fn expect_no_arguments(name: &str, args: &[&str]) -> Result<(), CommandParseError> {
+fn expect_no_arguments(name: &str, args: &[String]) -> Result<(), CommandParseError> {
     if args.is_empty() {
         Ok(())
     } else {
@@ -581,7 +715,7 @@ fn expect_no_arguments(name: &str, args: &[&str]) -> Result<(), CommandParseErro
     }
 }
 
-fn parse_zoom(args: &[&str]) -> Result<Command, CommandParseError> {
+fn parse_zoom(args: &[String]) -> Result<Command, CommandParseError> {
     if args.is_empty() {
         return Err(CommandParseError::MissingArgument("/zoom <factor>"));
     }
@@ -589,17 +723,17 @@ fn parse_zoom(args: &[&str]) -> Result<Command, CommandParseError> {
         return Err(CommandParseError::UnexpectedArguments("zoom".to_string()));
     }
 
-    let raw = args[0];
+    let raw = &args[0];
     let scale = raw
         .parse::<f64>()
         .ok()
         .filter(|value| value.is_finite() && *value > 0.0)
-        .ok_or_else(|| CommandParseError::InvalidZoomFactor(raw.to_string()))?;
+        .ok_or_else(|| CommandParseError::InvalidZoomFactor(raw.clone()))?;
 
     Ok(Command::ZoomTo { scale })
 }
 
-fn parse_page(args: &[&str]) -> Result<Command, CommandParseError> {
+fn parse_page(args: &[String]) -> Result<Command, CommandParseError> {
     if args.is_empty() {
         return Err(CommandParseError::MissingArgument("/page <number>"));
     }
@@ -607,10 +741,10 @@ fn parse_page(args: &[&str]) -> Result<Command, CommandParseError> {
         return Err(CommandParseError::UnexpectedArguments("page".to_string()));
     }
 
-    let raw = args[0];
+    let raw = &args[0];
     let page = raw
         .parse::<usize>()
-        .map_err(|_| CommandParseError::InvalidPageNumber(raw.to_string()))?;
+        .map_err(|_| CommandParseError::InvalidPageNumber(raw.clone()))?;
     Ok(Command::GoToPage { page })
 }
 
@@ -694,7 +828,7 @@ mod tests {
         let (name, args) = split_command_line("/open /home/user/a.png")
             .expect("command line with path argument should tokenize");
         assert_eq!(name, "open");
-        assert_eq!(args, vec!["/home/user/a.png"]);
+        assert_eq!(args, vec!["/home/user/a.png".to_string()]);
 
         assert_eq!(
             parse_command("/open /home/user/a.png"),
@@ -710,7 +844,7 @@ mod tests {
         let (name, args) =
             split_command_line("//weird /path").expect("only the first slash is a trigger");
         assert_eq!(name, "/weird");
-        assert_eq!(args, vec!["/path"]);
+        assert_eq!(args, vec!["/path".to_string()]);
     }
 
     #[test]
@@ -1138,4 +1272,87 @@ mod tests {
             Err(CommandParseError::UnexpectedArguments("page".to_string()))
         );
     }
+    #[test]
+    fn parses_goto_and_open_with_quoted_paths() {
+        assert_eq!(
+            parse_command_bar("/goto 12"),
+            Ok(CommandBarCommand::Navigation(NavigationCommand::GotoFile {
+                index: 12
+            }))
+        );
+        assert_eq!(
+            parse_command_bar("goto 0"),
+            Ok(CommandBarCommand::Navigation(NavigationCommand::GotoFile {
+                index: 0
+            }))
+        );
+        assert_eq!(
+            parse_command_bar("/goto abc"),
+            Err(CommandParseError::InvalidFileIndex("abc".to_string()))
+        );
+        assert_eq!(
+            parse_command_bar("/goto -1"),
+            Err(CommandParseError::InvalidFileIndex("-1".to_string()))
+        );
+        assert_eq!(
+            parse_command_bar("/goto"),
+            Err(CommandParseError::MissingArgument("/goto <index>"))
+        );
+
+        assert_eq!(
+            parse_command_bar("/open /home/user/a.png"),
+            Ok(CommandBarCommand::Navigation(NavigationCommand::Open {
+                path: "/home/user/a.png".to_string()
+            }))
+        );
+        assert_eq!(
+            parse_command_bar("/open \"my photos/sunset 01.png\""),
+            Ok(CommandBarCommand::Navigation(NavigationCommand::Open {
+                path: "my photos/sunset 01.png".to_string()
+            }))
+        );
+        assert_eq!(
+            parse_command_bar("/open '/tmp/a b/c.png'"),
+            Ok(CommandBarCommand::Navigation(NavigationCommand::Open {
+                path: "/tmp/a b/c.png".to_string()
+            }))
+        );
+        assert_eq!(
+            parse_command_bar("/open /tmp/a b/c.png"),
+            Err(CommandParseError::UnexpectedArguments("open".to_string()))
+        );
+        assert_eq!(
+            parse_command_bar("/open \"unterminated"),
+            Err(CommandParseError::InvalidArgument(
+                "unterminated quote".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_command_bar("/open"),
+            Err(CommandParseError::MissingArgument("/open <path>"))
+        );
+    }
+
+    #[test]
+    fn parses_help_command_forms() {
+        assert_eq!(
+            parse_command_bar("/help"),
+            Ok(CommandBarCommand::Help(HelpCommand::Overview))
+        );
+        assert_eq!(
+            parse_command_bar("/help zoom"),
+            Ok(CommandBarCommand::Help(HelpCommand::Topic(
+                "zoom".to_string()
+            )))
+        );
+        assert_eq!(
+            parse_command_bar("/help a b"),
+            Err(CommandParseError::UnexpectedArguments("help".to_string()))
+        );
+        assert_eq!(
+            parse_help_command("/next"),
+            Err(CommandParseError::UnknownCommand("next".to_string()))
+        );
+    }
+
 }

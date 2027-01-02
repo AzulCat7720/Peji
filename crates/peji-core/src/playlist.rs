@@ -169,6 +169,19 @@ impl Playlist {
             .map(|index| (index + 1, self.files.len()))
     }
 
+    /// Jump to a 1-based file index, clamping out-of-range values to the
+    /// first/last entry. Returns the selected zero-based index, or `None` when
+    /// the playlist is empty.
+    pub fn go_to(&mut self, one_based: usize) -> Option<usize> {
+        if self.files.is_empty() {
+            self.current = None;
+            return None;
+        }
+        let clamped = one_based.clamp(1, self.files.len());
+        self.current = Some(clamped - 1);
+        self.current
+    }
+
     /// Advance to the next image. Stops at the end instead of wrapping.
     /// Returns `true` only when the current index changed.
     pub fn next_image(&mut self) -> bool {
@@ -290,6 +303,21 @@ mod tests {
         assert_eq!(playlist.len(), 3);
         assert_eq!(playlist.position(), Some((1, 3)));
         assert_eq!(playlist.current_path(), Some(Path::new("page1.png")));
+    }
+
+    #[test]
+    fn go_to_clamps_out_of_range_indices() {
+        let entries = paths(&["a.png", "b.png", "c.png"]);
+        let mut playlist = Playlist::new(entries, Some(Path::new("a.png")));
+        assert_eq!(playlist.go_to(2), Some(1));
+        assert_eq!(playlist.current_path(), Some(Path::new("b.png")));
+        assert_eq!(playlist.go_to(0), Some(0));
+        assert_eq!(playlist.current_path(), Some(Path::new("a.png")));
+        assert_eq!(playlist.go_to(999), Some(2));
+        assert_eq!(playlist.current_path(), Some(Path::new("c.png")));
+
+        let mut empty = Playlist::default();
+        assert_eq!(empty.go_to(3), None);
     }
 
     #[test]

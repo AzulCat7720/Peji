@@ -4,6 +4,7 @@
 //! parsing. It has no dependency on egui/eframe or any other GUI library.
 
 mod command;
+mod command_bar;
 mod config;
 mod metadata;
 mod metadata_edit;
@@ -16,8 +17,14 @@ mod text_selection;
 mod viewport;
 
 pub use command::{
-    CommandBarCommand, CommandParseError, ConfigCommand, MetaCommand, OcrCommand, parse_command,
-    parse_command_bar, parse_config_command, parse_meta_command, parse_ocr_command,
+    CommandBarCommand, CommandParseError, ConfigCommand, HelpCommand, MetaCommand,
+    NavigationCommand, OcrCommand, parse_command, parse_command_bar, parse_config_command,
+    parse_help_command, parse_meta_command, parse_navigation_command, parse_ocr_command,
+};
+pub use command_bar::{
+    COMMAND_DOCS, CommandDoc, CommandHistory, CommandLineEditor, CompletionSession,
+    HISTORY_LIMIT, HistoryNavigator, command_docs, completion_candidates, find_command_doc,
+    help_overview, help_topic,
 };
 pub use config::{
     Action, AliasMap, BindingSource, ConfigError, ConfigWarning, KeyBinding, KeyCode,

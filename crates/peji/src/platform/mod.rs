@@ -62,6 +62,11 @@ pub(crate) fn config_file() -> Option<std::path::PathBuf> {
     Some(config_dir()?.join("config.toml"))
 }
 
+/// Persistent command history file (`<config_dir>/history`).
+pub(crate) fn history_file() -> Option<std::path::PathBuf> {
+    Some(config_dir()?.join("history"))
+}
+
 /// Shared config file and OCR model root for the current platform.
 pub(crate) fn ocr_paths() -> Option<peji_core::OcrPaths> {
     let dir = config_dir()?;

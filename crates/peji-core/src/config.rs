@@ -568,7 +568,7 @@ impl AliasMap {
 
 const BASE_COMMANDS: &[&str] = &[
     "next", "prev", "fit", "rot", "quit", "zoom", "page", "copy", "meta", "ocr", "config",
-    "reload",
+    "reload", "help", "open", "goto",
 ];
 
 fn is_known_base_command(name: &str) -> bool {

@@ -26,10 +26,12 @@ use pdf_source::{
     render_pdf_page,
 };
 use peji_core::{
-    Action, CommandBarCommand, ConfigCommand, FileMetadata, KeyBinding, KeyCode, LoadedConfig,
-    MetaCommand, MetadataEditError, MetadataEditor, MetadataPatch, MetadataSource, OcrCommand,
-    OcrError, OcrService, OperationKind, OperationOutcome, PageCursor, Playlist, TextSelection,
-    UndoRecord, Viewport, WritebackManager, crop_doc_region, load_config,
+    Action, CommandBarCommand, CommandHistory, CommandLineEditor, CompletionSession,
+    ConfigCommand, FileMetadata, HelpCommand, HistoryNavigator, KeyBinding, KeyCode, LoadedConfig,
+    MetaCommand, MetadataEditError, MetadataEditor, MetadataPatch, MetadataSource,
+    NavigationCommand, OcrCommand, OcrError, OcrService, OperationKind, OperationOutcome,
+    PageCursor, Playlist, TextSelection, UndoRecord, Viewport, WritebackManager, completion_candidates,
+    crop_doc_region, help_overview, help_topic, is_tier1_path, load_config,
     parse_command_bar_with_aliases, view_to_doc, write_default_config,
 };
 use render_plan::plan_render;
@@ -38,9 +40,9 @@ use svg_source::{
 };
 use writeback_worker::WritebackWorker;
 
-const COMMAND_HINT: &str =
-    "next | prev | zoom <factor> | page <number> | copy | meta [copy|gps|diff|apply [--dry-run]|discard|undo] | meta set <field> <value> | meta tag add|remove <tag> | meta unset <field> | meta writeback [--dry-run|confirm|cancel] | meta restore [confirm|cancel] | meta sidecar remove [confirm|cancel] | fit | rot | ocr on|off|list|use <scheme> | config path|show|init | reload | quit";
 const STATUS_MESSAGE_DURATION: Duration = Duration::from_secs(3);
+const STATUS_FADE_DURATION: Duration = Duration::from_millis(450);
+const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 
 /// The command bar opens on the typed `/` character, not on a physical key.
 ///
@@ -186,33 +188,63 @@ fn main() -> eframe::Result {
     )
 }
 
-#[derive(Default)]
 struct CommandBar {
     open: bool,
-    input: String,
+    editor: CommandLineEditor,
     error: Option<String>,
-    focus_requested: bool,
+    completion: Option<CompletionSession>,
+    history_nav: HistoryNavigator,
+    blink_epoch: Option<Instant>,
+}
+
+impl Default for CommandBar {
+    fn default() -> Self {
+        Self {
+            open: false,
+            editor: CommandLineEditor::new(),
+            error: None,
+            completion: None,
+            history_nav: HistoryNavigator::default(),
+            blink_epoch: None,
+        }
+    }
 }
 
 impl CommandBar {
     fn activate(&mut self) {
         self.open = true;
-        self.input.clear();
+        self.editor.clear();
         self.error = None;
-        self.focus_requested = true;
+        self.completion = None;
+        self.history_nav.reset();
+        self.blink_epoch = Some(Instant::now());
     }
 
     fn close(&mut self) {
         self.open = false;
-        self.input.clear();
+        self.editor.clear();
         self.error = None;
-        self.focus_requested = false;
+        self.completion = None;
+        self.history_nav.reset();
+        self.blink_epoch = None;
+    }
+
+    fn touched(&mut self) {
+        self.blink_epoch = Some(Instant::now());
+    }
+
+    fn clear_completion_and_error(&mut self) {
+        self.completion = None;
+        self.error = None;
     }
 }
 
 struct StatusMessage {
     text: String,
     expires_at: Instant,
+    fade_start: Instant,
+    fade_duration: Duration,
+    error: bool,
 }
 
 struct LoadedImage {
@@ -433,6 +465,9 @@ struct PejiApp {
     metadata_gps_revealed: bool,
     pending_meta_commands: Vec<MetaCommand>,
     pending_config_commands: Vec<ConfigCommand>,
+    history: CommandHistory,
+    history_path: Option<PathBuf>,
+    help_panel: Option<String>,
     config_path: Option<PathBuf>,
     config: LoadedConfig,
     config_warning: Option<String>,
@@ -462,6 +497,20 @@ impl PejiApp {
         }
 
         let ocr = platform::ocr_paths().map(OcrService::with_builtin_registry);
+        let history_path = platform::history_file();
+        let history = match &history_path {
+            Some(path) => match CommandHistory::load_from(path) {
+                Ok(history) => history,
+                Err(error) => {
+                    eprintln!(
+                        "[peji] failed to read history '{}': {error}",
+                        path.display()
+                    );
+                    CommandHistory::default()
+                }
+            },
+            None => CommandHistory::default(),
+        };
         let config_path = platform::config_file();
         let (config, config_error) = match &config_path {
             Some(path) => match load_config(path) {
@@ -514,6 +563,9 @@ impl PejiApp {
             metadata_gps_revealed: false,
             pending_meta_commands: Vec::new(),
             pending_config_commands: Vec::new(),
+            history,
+            history_path,
+            help_panel: None,
             config_path,
             config,
             config_warning,
@@ -530,17 +582,42 @@ impl PejiApp {
         self.set_status_with_duration(text, ctx, STATUS_MESSAGE_DURATION);
     }
 
+    fn set_status_error(&mut self, text: impl Into<String>, ctx: &egui::Context) {
+        self.set_status_inner(text.into(), ctx, STATUS_MESSAGE_DURATION, true);
+    }
+
     fn set_status_with_duration(
         &mut self,
         text: impl Into<String>,
         ctx: &egui::Context,
         duration: Duration,
     ) {
+        self.set_status_inner(text.into(), ctx, duration, false);
+    }
+
+    fn set_status_inner(
+        &mut self,
+        text: String,
+        ctx: &egui::Context,
+        duration: Duration,
+        error: bool,
+    ) {
+        let now = Instant::now();
+        let expires_at = now + duration;
+        let fade_duration = STATUS_FADE_DURATION.min(duration);
+        let fade_start = expires_at - fade_duration;
         self.status = Some(StatusMessage {
-            text: text.into(),
-            expires_at: Instant::now() + duration,
+            text,
+            expires_at,
+            fade_start,
+            fade_duration,
+            error,
         });
-        ctx.request_repaint_after(duration);
+        if fade_start > now {
+            ctx.request_repaint_after(fade_start - now);
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(50).min(duration));
+        }
     }
 
     fn poll_loader(&mut self, ctx: &egui::Context) {
@@ -792,7 +869,6 @@ impl PejiApp {
                 self.selection_drag_anchor = None;
                 self.ocr_drag_rect = None;
                 self.pending_ocr_request = None;
-                self.status = None;
                 self.viewport = None;
                 self.error = None;
                 self.pending_rerender_id = None;
@@ -859,7 +935,6 @@ impl PejiApp {
                     self.selection_drag_anchor = None;
                     self.ocr_drag_rect = None;
                     self.pending_ocr_request = None;
-                    self.status = None;
                 }
                 self.page_change_pending = false;
                 if reset {
@@ -1093,6 +1168,31 @@ impl PejiApp {
         }
     }
 
+    fn playlist_summary(&self) -> Option<String> {
+        let (index, total) = self.playlist.position()?;
+        let name = self
+            .playlist
+            .current_path()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Some(format!("{index} / {total} {name}"))
+    }
+
+    fn record_history(&mut self, command: &str) {
+        if !self.history.record(command) {
+            return;
+        }
+        if let Some(path) = &self.history_path
+            && let Err(error) = self.history.save_to(path)
+        {
+            eprintln!(
+                "[peji] failed to save history '{}': {error}",
+                path.display()
+            );
+        }
+    }
+
     fn apply_command(&mut self, command: Command, view_size: DocSize, ctx: &egui::Context) {
         match command {
             Command::Quit => {
@@ -1101,22 +1201,52 @@ impl PejiApp {
                 }
             }
             Command::Next => {
-                if self.ensure_no_pending_metadata_edit(ctx) && self.playlist.next_image() {
-                    self.load_current(ctx);
+                if self.ensure_no_pending_metadata_edit(ctx) {
+                    if self.playlist.next_image() {
+                        self.load_current(ctx);
+                        if let Some(summary) = self.playlist_summary() {
+                            self.set_status(summary, ctx);
+                        }
+                    } else if let Some(summary) = self.playlist_summary() {
+                        self.set_status(format!("Already at last file: {summary}"), ctx);
+                    } else {
+                        self.set_status_error("No files in the directory", ctx);
+                    }
                 }
             }
             Command::Previous => {
-                if self.ensure_no_pending_metadata_edit(ctx) && self.playlist.previous_image() {
-                    self.load_current(ctx);
+                if self.ensure_no_pending_metadata_edit(ctx) {
+                    if self.playlist.previous_image() {
+                        self.load_current(ctx);
+                        if let Some(summary) = self.playlist_summary() {
+                            self.set_status(summary, ctx);
+                        }
+                    } else if let Some(summary) = self.playlist_summary() {
+                        self.set_status(format!("Already at first file: {summary}"), ctx);
+                    } else {
+                        self.set_status_error("No files in the directory", ctx);
+                    }
                 }
             }
             Command::NextPage => self.advance_page_or_file(true, ctx),
             Command::PreviousPage => self.advance_page_or_file(false, ctx),
-            Command::GoToPage { page } => self.go_to_pdf_page(page, ctx),
+            Command::GoToPage { page } => {
+                if self.pdf_page.is_some() {
+                    self.go_to_pdf_page(page, ctx);
+                    if let Some(cursor) = self.pdf_page {
+                        self.set_status(
+                            format!("Page {} / {}", cursor.current_page(), cursor.total()),
+                            ctx,
+                        );
+                    }
+                } else {
+                    self.set_status_error("No PDF document is open", ctx);
+                }
+            }
             Command::CopySelection => {
                 let text = self.text_selection.selected_text().to_owned();
                 if text.is_empty() {
-                    self.set_status("No text selected to copy", ctx);
+                    self.set_status_error("No text selected to copy", ctx);
                 } else {
                     let count = text.chars().count();
                     ctx.copy_text(text);
@@ -1139,8 +1269,53 @@ impl PejiApp {
             | Command::FitToWindow
             | Command::Rotate { .. }
             | Command::Pan { .. } => {
-                if let (Some(image), Some(viewport)) = (&self.image, &mut self.viewport) {
-                    viewport.apply_command(command, image.size, view_size);
+                let feedback = if let (Some(image), Some(viewport)) =
+                    (&self.image, &mut self.viewport)
+                {
+                    if viewport.apply_command(command, image.size, view_size) {
+                        Some((viewport.scale(), viewport.rotation().degrees()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                match command {
+                    Command::ZoomTo { .. } => {
+                        if let Some((scale, _)) = feedback {
+                            self.set_status(format!("Zoom: {:.0}%", scale * 100.0), ctx);
+                        } else {
+                            self.set_status_error("No document is open", ctx);
+                        }
+                    }
+                    Command::ActualSize => {
+                        if let Some((scale, _)) = feedback {
+                            self.set_status(
+                                format!("Zoom: {:.0}% (actual size)", scale * 100.0),
+                                ctx,
+                            );
+                        } else {
+                            self.set_status_error("No document is open", ctx);
+                        }
+                    }
+                    Command::FitToWindow => {
+                        if let Some((scale, _)) = feedback {
+                            self.set_status(
+                                format!("Zoom: {:.0}% (fit to window)", scale * 100.0),
+                                ctx,
+                            );
+                        } else {
+                            self.set_status_error("No document is open", ctx);
+                        }
+                    }
+                    Command::Rotate { .. } => {
+                        if let Some((_, degrees)) = feedback {
+                            self.set_status(format!("Rotation: {degrees:.0}°"), ctx);
+                        } else {
+                            self.set_status_error("No document is open", ctx);
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1653,35 +1828,7 @@ impl PejiApp {
 
     fn handle_command_bar_input(&mut self, ui: &mut egui::Ui) {
         if self.command_bar.open {
-            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                self.command_bar.close();
-                return;
-            }
-            if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                let input = self.command_bar.input.clone();
-                match parse_command_bar_with_aliases(&input, &self.config.aliases) {
-                    Ok(CommandBarCommand::Core(command)) => {
-                        self.command_bar.close();
-                        self.pending_commands.push(command);
-                    }
-                    Ok(CommandBarCommand::Ocr(command)) => {
-                        self.command_bar.close();
-                        self.pending_ocr_commands.push(command);
-                    }
-                    Ok(CommandBarCommand::Meta(command)) => {
-                        self.command_bar.close();
-                        self.pending_meta_commands.push(command);
-                    }
-                    Ok(CommandBarCommand::Config(command)) => {
-                        self.command_bar.close();
-                        self.pending_config_commands.push(command);
-                    }
-                    Err(error) => {
-                        self.command_bar.error = Some(error.to_string());
-                        self.command_bar.focus_requested = true;
-                    }
-                }
-            }
+            self.process_command_bar_events(ui);
         } else {
             let bindings = self
                 .config
@@ -1722,6 +1869,321 @@ impl PejiApp {
                 self.command_bar.activate();
             }
         }
+    }
+
+    fn process_command_bar_events(&mut self, ui: &mut egui::Ui) {
+        let events = ui.input(|input| input.events.clone());
+        for event in events {
+            match event {
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let ctrl = modifiers.command || modifiers.ctrl;
+                    let shift = modifiers.shift;
+                    if ctrl {
+                        match key {
+                            egui::Key::A => {
+                                self.command_bar.editor.home();
+                                self.command_bar.clear_completion_and_error();
+                                self.command_bar.history_nav.reset();
+                                self.command_bar.touched();
+                            }
+                            egui::Key::E => {
+                                self.command_bar.editor.end();
+                                self.command_bar.clear_completion_and_error();
+                                self.command_bar.history_nav.reset();
+                                self.command_bar.touched();
+                            }
+                            egui::Key::U => {
+                                self.command_bar.editor.kill_to_start();
+                                self.command_bar.clear_completion_and_error();
+                                self.command_bar.history_nav.reset();
+                                self.command_bar.touched();
+                            }
+                            egui::Key::K => {
+                                self.command_bar.editor.kill_to_end();
+                                self.command_bar.clear_completion_and_error();
+                                self.command_bar.history_nav.reset();
+                                self.command_bar.touched();
+                            }
+                            egui::Key::W => {
+                                self.command_bar.editor.delete_word_before();
+                                self.command_bar.clear_completion_and_error();
+                                self.command_bar.history_nav.reset();
+                                self.command_bar.touched();
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
+                    match key {
+                        egui::Key::Escape => {
+                            if self.command_bar.completion.is_some() {
+                                self.command_bar.completion = None;
+                                self.command_bar.error = None;
+                            } else {
+                                self.command_bar.close();
+                            }
+                            self.command_bar.touched();
+                        }
+                        egui::Key::Enter => {
+                            let ctx = ui.ctx().clone();
+                            self.submit_command_bar(&ctx);
+                        }
+                        egui::Key::Tab => {
+                            self.tab_complete(shift);
+                        }
+                        egui::Key::Backspace => {
+                            self.command_bar.editor.backspace();
+                            self.command_bar.clear_completion_and_error();
+                            self.command_bar.history_nav.reset();
+                            self.command_bar.touched();
+                        }
+                        egui::Key::Delete => {
+                            self.command_bar.editor.delete_forward();
+                            self.command_bar.clear_completion_and_error();
+                            self.command_bar.history_nav.reset();
+                            self.command_bar.touched();
+                        }
+                        egui::Key::ArrowLeft => {
+                            self.command_bar.editor.move_left();
+                            self.command_bar.completion = None;
+                            self.command_bar.history_nav.reset();
+                            self.command_bar.touched();
+                        }
+                        egui::Key::ArrowRight => {
+                            self.command_bar.editor.move_right();
+                            self.command_bar.completion = None;
+                            self.command_bar.history_nav.reset();
+                            self.command_bar.touched();
+                        }
+                        egui::Key::Home => {
+                            self.command_bar.editor.home();
+                            self.command_bar.completion = None;
+                            self.command_bar.history_nav.reset();
+                            self.command_bar.touched();
+                        }
+                        egui::Key::End => {
+                            self.command_bar.editor.end();
+                            self.command_bar.completion = None;
+                            self.command_bar.history_nav.reset();
+                            self.command_bar.touched();
+                        }
+                        egui::Key::ArrowUp => {
+                            if self.command_bar.completion.is_some() {
+                                if let Some(text) = self
+                                    .command_bar
+                                    .completion
+                                    .as_mut()
+                                    .and_then(CompletionSession::select_previous)
+                                    .map(str::to_string)
+                                {
+                                    self.command_bar.editor.set_text(text);
+                                }
+                            } else {
+                                let current = self.command_bar.editor.text().to_string();
+                                if let Some(entry) =
+                                    self.command_bar.history_nav.previous(&self.history, &current)
+                                {
+                                    self.command_bar.editor.set_text(entry);
+                                }
+                            }
+                            self.command_bar.error = None;
+                            self.command_bar.touched();
+                        }
+                        egui::Key::ArrowDown => {
+                            if self.command_bar.completion.is_some() {
+                                if let Some(text) = self
+                                    .command_bar
+                                    .completion
+                                    .as_mut()
+                                    .and_then(CompletionSession::select_next)
+                                    .map(str::to_string)
+                                {
+                                    self.command_bar.editor.set_text(text);
+                                }
+                            } else if let Some(entry) =
+                                self.command_bar.history_nav.next(&self.history)
+                            {
+                                self.command_bar.editor.set_text(entry);
+                            }
+                            self.command_bar.error = None;
+                            self.command_bar.touched();
+                        }
+                        _ => {}
+                    }
+                }
+                egui::Event::Text(text) if !text.is_empty() => {
+                    self.command_bar.editor.insert(&text);
+                    self.command_bar.clear_completion_and_error();
+                    self.command_bar.history_nav.reset();
+                    self.command_bar.touched();
+                }
+                egui::Event::Paste(text) if !text.is_empty() => {
+                    self.command_bar.editor.insert(&text);
+                    self.command_bar.clear_completion_and_error();
+                    self.command_bar.history_nav.reset();
+                    self.command_bar.touched();
+                }
+                _ => {}
+            }
+        }
+        ui.input_mut(|input| {
+            input.events.retain(|event| {
+                !matches!(
+                    event,
+                    egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Paste(_)
+                )
+            });
+        });
+    }
+
+    fn tab_complete(&mut self, reverse: bool) {
+        if self.command_bar.completion.is_some() {
+            let selected = self
+                .command_bar
+                .completion
+                .as_mut()
+                .and_then(|session| {
+                    if reverse {
+                        session.select_previous()
+                    } else {
+                        session.select_next()
+                    }
+                })
+                .map(str::to_string);
+            if let Some(text) = selected {
+                self.command_bar.editor.set_text(text);
+            }
+        } else {
+            let candidates = completion_candidates(self.command_bar.editor.text());
+            if let Some(session) = CompletionSession::new(candidates) {
+                if let Some(text) = session.current().map(str::to_string) {
+                    self.command_bar.editor.set_text(text);
+                }
+                self.command_bar.completion = Some(session);
+            }
+        }
+        self.command_bar.error = None;
+        self.command_bar.touched();
+    }
+
+    fn submit_command_bar(&mut self, ctx: &egui::Context) {
+        let input = self.command_bar.editor.text().trim().to_string();
+        if input.is_empty() {
+            self.command_bar.close();
+            return;
+        }
+        match parse_command_bar_with_aliases(&input, &self.config.aliases) {
+            Ok(command) => {
+                self.command_bar.close();
+                self.record_history(&input);
+                match command {
+                    CommandBarCommand::Core(command) => self.pending_commands.push(command),
+                    CommandBarCommand::Ocr(command) => self.pending_ocr_commands.push(command),
+                    CommandBarCommand::Meta(command) => self.pending_meta_commands.push(command),
+                    CommandBarCommand::Config(command) => {
+                        self.pending_config_commands.push(command);
+                    }
+                    CommandBarCommand::Help(command) => self.apply_help_command(command, ctx),
+                    CommandBarCommand::Navigation(command) => {
+                        self.apply_navigation_command(command, ctx);
+                    }
+                }
+            }
+            Err(error) => {
+                self.command_bar.error = Some(error.to_string());
+                self.command_bar.completion = None;
+                self.command_bar.touched();
+            }
+        }
+    }
+
+    fn apply_help_command(&mut self, command: HelpCommand, ctx: &egui::Context) {
+        match command {
+            HelpCommand::Overview => {
+                self.help_panel = Some(help_overview());
+            }
+            HelpCommand::Topic(topic) => match help_topic(&topic) {
+                Some(text) => self.help_panel = Some(text),
+                None => self.set_status_error(
+                    format!("unknown command: {topic} (run /help for the list)"),
+                    ctx,
+                ),
+            },
+        }
+    }
+
+    fn apply_navigation_command(&mut self, command: NavigationCommand, ctx: &egui::Context) {
+        match command {
+            NavigationCommand::GotoFile { index } => {
+                if self.playlist.is_empty() {
+                    self.set_status_error("No files in the directory", ctx);
+                    return;
+                }
+                if !self.ensure_no_pending_metadata_edit(ctx) {
+                    return;
+                }
+                let previous = self.playlist.current_index();
+                let Some(selected) = self.playlist.go_to(index) else {
+                    self.set_status_error("No files in the directory", ctx);
+                    return;
+                };
+                if previous != Some(selected) {
+                    self.load_current(ctx);
+                }
+                if let Some(summary) = self.playlist_summary() {
+                    self.set_status(summary, ctx);
+                }
+            }
+            NavigationCommand::Open { path } => self.open_path(&path, ctx),
+        }
+    }
+
+    fn open_path(&mut self, raw_path: &str, ctx: &egui::Context) {
+        let raw = raw_path.trim();
+        if raw.is_empty() {
+            self.set_status_error("Open failed: path is empty", ctx);
+            return;
+        }
+        let requested = PathBuf::from(raw);
+        let path = if requested.is_absolute() {
+            requested
+        } else {
+            self.playlist
+                .current_path()
+                .and_then(Path::parent)
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(|parent| parent.join(&requested))
+                .unwrap_or(requested)
+        };
+        if !path.is_file() {
+            self.set_status_error(
+                format!("Open failed: file not found: {}", path.display()),
+                ctx,
+            );
+            return;
+        }
+        if !is_tier1_path(&path) {
+            self.set_status_error(
+                format!("Open failed: unsupported file type: {}", path.display()),
+                ctx,
+            );
+            return;
+        }
+        if !self.ensure_no_pending_metadata_edit(ctx) {
+            return;
+        }
+        let entries = scan_directory(&path);
+        self.playlist = Playlist::new(entries, Some(&path));
+        self.load_current(ctx);
+        let summary = self
+            .playlist_summary()
+            .unwrap_or_else(|| path.display().to_string());
+        self.set_status(format!("Opened: {summary}"), ctx);
     }
 
     fn apply_config_command(&mut self, command: ConfigCommand, ctx: &egui::Context) {
@@ -1793,26 +2255,175 @@ impl PejiApp {
     }
 
     fn draw_command_bar(&mut self, ui: &mut egui::Ui) {
+        let blink_elapsed = self
+            .command_bar
+            .blink_epoch
+            .map(|epoch| epoch.elapsed())
+            .unwrap_or_default();
+        let interval_ms = CURSOR_BLINK_INTERVAL.as_millis() as u64;
+        let elapsed_ms = blink_elapsed.as_millis() as u64;
+        let cursor_visible = (elapsed_ms / interval_ms) % 2 == 0;
+        let next_blink_ms = interval_ms - (elapsed_ms % interval_ms);
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(next_blink_ms.max(1)));
+
         egui::Panel::bottom("peji_command_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("/");
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.command_bar.input)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(COMMAND_HINT),
-                );
-                if self.command_bar.focus_requested {
-                    response.request_focus();
-                    self.command_bar.focus_requested = false;
-                }
-            });
+            let panel_fill = ui.visuals().extreme_bg_color;
+            if let Some(session) = &self.command_bar.completion {
+                egui::Frame::NONE
+                    .fill(panel_fill)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(150.0)
+                            .show(ui, |ui| {
+                                for (index, candidate) in
+                                    session.candidates().iter().enumerate()
+                                {
+                                    let selected = index == session.selected();
+                                    let fill = if selected {
+                                        ui.visuals().selection.bg_fill
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    };
+                                    egui::Frame::NONE
+                                        .fill(fill)
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            let marker = if selected { "▸ " } else { "  " };
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{marker}{candidate}"
+                                                ))
+                                                .monospace(),
+                                            );
+                                        });
+                                }
+                            });
+                    });
+            }
+
+            egui::Frame::NONE
+                .fill(panel_fill)
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+                    let text = self.command_bar.editor.text();
+                    let cursor = self.command_bar.editor.cursor();
+                    let before = &text[..cursor];
+                    let after = &text[cursor..];
+                    let normal = egui::TextFormat {
+                        font_id: font_id.clone(),
+                        color: ui.visuals().text_color(),
+                        ..Default::default()
+                    };
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(
+                        "/ ",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_id.clone(),
+                            color: ui.visuals().strong_text_color(),
+                            ..Default::default()
+                        },
+                    );
+                    job.append(before, 0.0, normal.clone());
+                    let cursor_color = if cursor_visible {
+                        ui.visuals().strong_text_color()
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    };
+                    job.append(
+                        "▌",
+                        0.0,
+                        egui::TextFormat {
+                            font_id: font_id.clone(),
+                            color: cursor_color,
+                            ..Default::default()
+                        },
+                    );
+                    if text.is_empty() {
+                        job.append(
+                            " type /help for commands · Tab completes · ↑↓ history",
+                            0.0,
+                            egui::TextFormat {
+                                font_id,
+                                color: ui.visuals().weak_text_color(),
+                                ..Default::default()
+                            },
+                        );
+                    } else {
+                        job.append(after, 0.0, normal);
+                    }
+                    ui.add(egui::Label::new(job));
+                });
+
             if let Some(error) = &self.command_bar.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                egui::Frame::NONE
+                    .fill(panel_fill)
+                    .inner_margin(egui::Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(error)
+                                    .monospace()
+                                    .color(ui.visuals().error_fg_color),
+                            )
+                            .wrap(),
+                        );
+                    });
             }
         });
     }
 
+    fn draw_help_panel(&mut self, ui: &egui::Ui) {
+        let Some(text) = self.help_panel.as_deref() else {
+            return;
+        };
+        let mut close_requested = false;
+        let max_height = (ui.ctx().content_rect().height() - 180.0).max(180.0);
+        egui::Area::new(egui::Id::unique("peji_help_panel"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(560.0);
+                    ui.horizontal(|ui| {
+                        ui.strong("Help");
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.small_button("×").clicked() {
+                                    close_requested = true;
+                                }
+                                ui.label(egui::RichText::new("Esc closes").small());
+                            },
+                        );
+                    });
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .max_height(max_height)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(text).monospace()).wrap(),
+                            );
+                        });
+                });
+            });
+        if close_requested {
+            self.help_panel = None;
+        }
+    }
+
     fn handle_shortcuts(&mut self, ui: &mut egui::Ui) {
+        if self.help_panel.is_some()
+            && ui.input_mut(|input| {
+                input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+            })
+        {
+            self.help_panel = None;
+            return;
+        }
         let mut triggered_actions = Vec::new();
         // egui-winit turns Ctrl/Cmd+C into `Event::Copy` before key events;
         // also check the key shortcut directly for integrators that don't.
@@ -2311,7 +2922,28 @@ impl PejiApp {
         let page_label = self
             .pdf_page
             .map(|cursor| format!("Page {} / {}", cursor.current_page(), cursor.total()));
-        let status = self.status.as_ref().map(|status| status.text.as_str());
+        let status_display = self.status.as_ref().map(|status| {
+            let now = Instant::now();
+            let alpha = if now >= status.fade_start {
+                let remaining = status.expires_at.saturating_duration_since(now).as_secs_f32();
+                let total = status.fade_duration.as_secs_f32().max(f32::EPSILON);
+                (remaining / total).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let base = if status.error {
+                ui.visuals().error_fg_color
+            } else {
+                ui.visuals().strong_text_color()
+            };
+            let color = egui::Color32::from_rgba_unmultiplied(
+                base.r(),
+                base.g(),
+                base.b(),
+                (alpha * f32::from(u8::MAX)).round() as u8,
+            );
+            (status.text.as_str(), color)
+        });
         let config_warning = self.config_warning.as_deref();
 
         egui::Area::new(egui::Id::unique("peji_location"))
@@ -2327,13 +2959,9 @@ impl PejiApp {
                         ui.set_max_width(360.0);
                         ui.label(egui::RichText::new(notice).color(ui.visuals().warn_fg_color));
                     }
-                    if let Some(status) = status {
+                    if let Some((status, color)) = status_display {
                         ui.set_max_width(360.0);
-                        ui.label(
-                            egui::RichText::new(status)
-                                .small()
-                                .color(ui.visuals().warn_fg_color),
-                        );
+                        ui.label(egui::RichText::new(status).small().color(color));
                     }
                     if let Some(warning) = config_warning {
                         ui.set_max_width(420.0);
@@ -2377,12 +3005,16 @@ fn to_color_image(decoded: &DecodedImage) -> egui::ColorImage {
 impl eframe::App for PejiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        if self
-            .status
-            .as_ref()
-            .is_some_and(|status| Instant::now() >= status.expires_at)
-        {
-            self.status = None;
+        if let Some(status) = &self.status {
+            let now = Instant::now();
+            if now >= status.expires_at {
+                self.status = None;
+            } else if now < status.fade_start {
+                ctx.request_repaint_after(status.fade_start - now);
+            } else {
+                let remaining = status.expires_at - now;
+                ctx.request_repaint_after(remaining.min(Duration::from_millis(50)));
+            }
         }
         self.poll_loader(&ctx);
         self.poll_ocr_worker(&ctx);
@@ -2403,6 +3035,7 @@ impl eframe::App for PejiApp {
 
         self.draw_central_panel(ui);
         self.draw_metadata_panel(ui);
+        self.draw_help_panel(ui);
         self.draw_location_overlay(ui);
     }
 }
