@@ -10,7 +10,8 @@ mod svg_text;
 mod tool_resolver;
 mod writeback_worker;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -18,30 +19,33 @@ use std::time::{Duration, Instant};
 
 use core_types::{Command, DocPoint, DocRect, DocSize, DocToViewMatrix, TextSpan, ViewPoint};
 use eframe::egui;
-use image_source::{DecodedImage, load_raster};
+use image_source::{DecodedImage, load_raster, load_raster_thumbnail};
 use metadata_worker::MetadataLoader;
 use ocr_worker::{OcrJobResult, OcrWorker};
 use pdf_source::{
     INITIAL_PDF_SCALE, PdfSource, extract_pdf_page_text, is_pdf_path, load_pdf_document,
-    render_pdf_page,
+    render_pdf_page, render_pdf_thumbnail,
 };
 use peji_core::{
     Action, CommandBarCommand, CommandHistory, CommandLineEditor, CompletionSession,
-    ConfigCommand, EdgeReveal, FileMetadata, GeneralSettings, HelpCommand, HistoryNavigator,
-    KeyBinding, KeyCode, LoadedConfig, MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT, MetaCommand,
+    ConfigCommand, ContextMenuAction, ContextMenuState, EdgeReveal, FileMetadata, GeneralSettings,
+    HelpCommand, HistoryNavigator, KeyBinding, KeyCode, LoadedConfig, MAX_HISTORY_LIMIT,
+    MAX_THUMBNAIL_CACHE_LIMIT, MIN_HISTORY_LIMIT, MIN_THUMBNAIL_CACHE_LIMIT, MetaCommand,
     MetadataEditError, MetadataEditor, MetadataPatch, MetadataSource, ModifierTapTracker,
     NavigationCommand, OcrCommand, OcrError, OcrPlanStatus, OcrService, OcrUseOutcome,
     OperationKind, OperationOutcome, PageCursor, Playlist, TextSelection, ThemeColor, ThemeMode,
-    ToolbarMode, UndoRecord, Viewport, WritebackManager, completion_candidates, crop_doc_region,
-    format_size, help_overview, help_topic, is_tier1_path, load_config,
-    parse_command_bar_with_aliases, parse_hex_color, remove_alias, reset_all_keybindings,
-    reset_keybinding, save_alias, set_history_limit, set_keybinding, set_metadata_backup,
-    set_theme_color, set_theme_mode, set_toolbar_mode, view_to_doc, write_default_config,
+    ThumbnailCache, ToolbarMode, UndoRecord, Viewport, WritebackManager, completion_candidates,
+    context_menu_items, crop_doc_region, format_size, help_overview, help_topic, is_tier1_path,
+    load_config, parse_command_bar_with_aliases, parse_hex_color, remove_alias,
+    reset_all_keybindings, reset_keybinding, resolve_dropped_paths, save_alias, set_history_limit,
+    set_keybinding, set_metadata_backup, set_theme_color, set_theme_mode,
+    set_thumbnail_cache_limit, set_thumbnails, set_toolbar_mode, thumbnail_load_range, view_to_doc,
+    visible_thumbnail_range, write_default_config,
 };
 use render_plan::plan_render;
 use svg_source::{
     INITIAL_SVG_SCALE, SvgDocument, is_svg_path, load_svg_document, rasterize_svg_bytes,
-    render_svg_document,
+    render_svg_document, render_svg_thumbnail,
 };
 use writeback_worker::WritebackWorker;
 
@@ -52,7 +56,14 @@ const MINIMAL_HINT_DURATION: Duration = Duration::from_millis(2200);
 const EDGE_REVEAL_FADE_DURATION: Duration = Duration::from_millis(160);
 const EDGE_TRIGGER_TOP_BAND: f32 = 58.0;
 const EDGE_TRIGGER_BOTTOM_BAND: f32 = 26.0;
+const THUMBNAIL_MAX_SIZE: u32 = 96;
+const THUMBNAIL_DISPLAY_SIZE: f32 = 56.0;
+const THUMBNAIL_ITEM_PITCH: f32 = 62.0;
+const THUMBNAIL_STRIP_HEIGHT: f32 = 78.0;
+const THUMBNAIL_OVERSCAN: usize = 4;
+const MAX_CONCURRENT_THUMBNAIL_JOBS: usize = 4;
 const EMBEDDED_LOGO_SVG: &[u8] = include_bytes!("../../../assets/LOGO/Peji_logo.svg");
+const APP_TITLE: &str = concat!("Peji ", env!("CARGO_PKG_VERSION"));
 
 fn rasterize_embedded_logo(size: u32) -> Option<DecodedImage> {
     rasterize_svg_bytes(EMBEDDED_LOGO_SVG, size, size).ok()
@@ -358,7 +369,9 @@ const RERENDER_DEBOUNCE: Duration = Duration::from_millis(180);
 
 fn main() -> eframe::Result {
     let path = std::env::args_os().nth(1).map(PathBuf::from);
-    let mut viewport = egui::ViewportBuilder::default().with_inner_size([900.0, 640.0]);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_TITLE)
+        .with_inner_size([900.0, 640.0]);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -368,7 +381,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "Peji",
+        APP_TITLE,
         options,
         Box::new(move |cc| Ok(Box::new(PejiApp::new(path, cc)))),
     )
@@ -431,6 +444,18 @@ struct StatusMessage {
     fade_start: Instant,
     fade_duration: Duration,
     error: bool,
+}
+
+enum ThumbnailEntry {
+    Ready(egui::TextureHandle),
+    Failed,
+}
+
+struct ThumbnailResult {
+    id: u64,
+    generation: u64,
+    path: PathBuf,
+    outcome: Result<DecodedImage, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -679,6 +704,16 @@ fn load_document(path: &Path) -> Result<JobOutcome, String> {
     }
 }
 
+fn generate_thumbnail(path: &Path, max_size: u32) -> Result<DecodedImage, String> {
+    if is_svg_path(path) {
+        render_svg_thumbnail(path, max_size).map_err(|error| error.to_string())
+    } else if is_pdf_path(path) {
+        render_pdf_thumbnail(path, max_size).map_err(|error| error.to_string())
+    } else {
+        load_raster_thumbnail(path, max_size).map_err(|error| error.to_string())
+    }
+}
+
 struct PejiApp {
     playlist: Playlist,
     image: Option<LoadedImage>,
@@ -738,6 +773,17 @@ struct PejiApp {
     toggle_tap: ModifierTapTracker,
     last_frame_at: Instant,
     logo_texture: Option<egui::TextureHandle>,
+    is_fullscreen: bool,
+    context_menu_open: bool,
+    settings_thumbnail_limit_draft: usize,
+    thumbnail_cache: ThumbnailCache<PathBuf, ThumbnailEntry>,
+    thumbnail_tx: Sender<ThumbnailResult>,
+    thumbnail_rx: Receiver<ThumbnailResult>,
+    thumbnail_inflight: HashSet<(u64, PathBuf)>,
+    thumbnail_generation: u64,
+    next_thumbnail_job_id: u64,
+    thumbnail_scroll_to_current: bool,
+    thumbnail_viewport_width: f32,
 }
 
 impl PejiApp {
@@ -805,6 +851,9 @@ impl PejiApp {
         });
         let toolbar_mode = config.general.toolbar_mode;
         let settings_theme_color_draft = config.general.theme_color.to_hex();
+        let settings_thumbnail_limit_draft = config.general.thumbnail_cache_limit;
+        let thumbnail_cache = ThumbnailCache::new(config.general.thumbnail_cache_limit);
+        let (thumbnail_tx, thumbnail_rx) = mpsc::channel();
 
         Self {
             playlist,
@@ -865,6 +914,17 @@ impl PejiApp {
             toggle_tap: ModifierTapTracker::new(),
             last_frame_at: Instant::now(),
             logo_texture,
+            is_fullscreen: false,
+            context_menu_open: false,
+            settings_thumbnail_limit_draft,
+            thumbnail_cache,
+            thumbnail_tx,
+            thumbnail_rx,
+            thumbnail_inflight: HashSet::new(),
+            thumbnail_generation: 0,
+            next_thumbnail_job_id: 0,
+            thumbnail_scroll_to_current: true,
+            thumbnail_viewport_width: 0.0,
         }
     }
 
@@ -1311,6 +1371,7 @@ impl PejiApp {
         // intentionally persists across files.
         self.metadata_gps_revealed = false;
         self.status = None;
+        self.thumbnail_scroll_to_current = true;
         if let Some(path) = self.playlist.current_path().map(Path::to_path_buf) {
             self.pending_metadata_id = Some(self.metadata_loader.request(path.clone(), ctx));
             self.pending_document_id = Some(self.loader.request_document(path, ctx));
@@ -1656,6 +1717,7 @@ impl PejiApp {
             Action::CommandBar => self.command_bar.activate(),
             Action::Settings => self.open_settings(),
             Action::ToggleToolbar => self.toggle_toolbar_mode(ctx),
+            Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
             Action::ZoomIn => self.pending_commands.push(Command::Zoom {
                 factor: 1.25,
                 anchor,
@@ -1675,6 +1737,19 @@ impl PejiApp {
         }
     }
 
+    fn toggle_fullscreen(&mut self, ctx: &egui::Context) {
+        self.is_fullscreen = !self.is_fullscreen;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.is_fullscreen));
+        self.set_status(
+            format!(
+                "全屏：{}",
+                if self.is_fullscreen { "开启" } else { "关闭" }
+            ),
+            ctx,
+        );
+        ctx.request_repaint();
+    }
+
     fn toggle_toolbar_mode(&mut self, ctx: &egui::Context) {
         let mode = self.toolbar_mode.toggled();
         self.toolbar_mode = mode;
@@ -1689,6 +1764,33 @@ impl PejiApp {
         }
         self.set_status(format!("界面模式：{}", mode.label()), ctx);
         ctx.request_repaint();
+    }
+
+    fn apply_context_menu_action(&mut self, action: ContextMenuAction, ctx: &egui::Context) {
+        match action {
+            ContextMenuAction::CopySelection => self.dispatch_action(Action::Copy, ctx),
+            ContextMenuAction::OcrSelection => {
+                let Some(rect) = self.text_selection.selection_rect() else {
+                    self.set_status_error("请先在图片上选择 OCR 区域", ctx);
+                    return;
+                };
+                if !self.ocr.as_ref().is_some_and(|service| service.enabled()) {
+                    self.set_status_error("OCR 未启用，请先运行 /ocr on", ctx);
+                    return;
+                }
+                self.start_ocr_request(rect, ctx);
+            }
+            ContextMenuAction::Metadata => {
+                self.apply_meta_command(MetaCommand::Toggle, ctx);
+            }
+            ContextMenuAction::FitToWindow => self.dispatch_action(Action::FitToWindow, ctx),
+            ContextMenuAction::ActualSize => self.dispatch_action(Action::ActualSize, ctx),
+            ContextMenuAction::Rotate => self.dispatch_action(Action::Rotate, ctx),
+            ContextMenuAction::ToggleFullscreen => {
+                self.dispatch_action(Action::ToggleFullscreen, ctx);
+            }
+            ContextMenuAction::Settings => self.dispatch_action(Action::Settings, ctx),
+        }
     }
 
     fn apply_ocr_command(&mut self, command: OcrCommand, ctx: &egui::Context) {
@@ -2547,13 +2649,48 @@ impl PejiApp {
         if !self.ensure_no_pending_metadata_edit(ctx) {
             return;
         }
+        self.open_file_with_playlist(path, ctx);
+    }
+
+    fn open_file_with_playlist(&mut self, path: PathBuf, ctx: &egui::Context) {
+        let previous_dir = self
+            .playlist
+            .current_path()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf);
+        let new_dir = path.parent().map(Path::to_path_buf);
         let entries = scan_directory(&path);
         self.playlist = Playlist::new(entries, Some(&path));
+        if previous_dir != new_dir {
+            self.reset_thumbnail_state();
+        }
+        self.thumbnail_scroll_to_current = true;
         self.load_current(ctx);
         let summary = self
             .playlist_summary()
             .unwrap_or_else(|| path.display().to_string());
         self.set_status(format!("Opened: {summary}"), ctx);
+    }
+
+    fn reset_thumbnail_state(&mut self) {
+        self.thumbnail_generation = self.thumbnail_generation.wrapping_add(1);
+        self.thumbnail_cache.clear();
+        self.thumbnail_inflight.clear();
+        self.thumbnail_scroll_to_current = true;
+    }
+
+    fn handle_dropped_paths(&mut self, paths: &[PathBuf], ctx: &egui::Context) {
+        match resolve_dropped_paths(paths) {
+            Ok(open) => {
+                if !self.ensure_no_pending_metadata_edit(ctx) {
+                    return;
+                }
+                self.open_file_with_playlist(open.path, ctx);
+            }
+            Err(error) => {
+                self.set_status_error(format!("拖拽打开失败：{error}"), ctx);
+            }
+        }
     }
 
     fn apply_config_command(&mut self, command: ConfigCommand, ctx: &egui::Context) {
@@ -2605,6 +2742,7 @@ impl PejiApp {
         self.settings_pending_delete_plan = None;
         self.settings_history_draft = self.config.general.history_limit;
         self.settings_theme_color_draft = self.config.general.theme_color.to_hex();
+        self.settings_thumbnail_limit_draft = self.config.general.thumbnail_cache_limit;
         self.sync_alias_rows();
     }
 
@@ -2625,6 +2763,7 @@ impl PejiApp {
         let history_limit = config.general.history_limit;
         let toolbar_mode = config.general.toolbar_mode;
         let theme_color_draft = config.general.theme_color.to_hex();
+        let thumbnail_cache_limit = config.general.thumbnail_cache_limit;
         let summary = config.conflict_summary();
         let mode_changed = self.toolbar_mode != toolbar_mode;
         self.config = config;
@@ -2639,7 +2778,9 @@ impl PejiApp {
         if mode_changed {
             self.toolbar_reveal.reset();
         }
+        self.thumbnail_cache.set_capacity(thumbnail_cache_limit);
         self.settings_theme_color_draft = theme_color_draft;
+        self.settings_thumbnail_limit_draft = thumbnail_cache_limit;
         apply_theme_to_context(ctx, &self.config.general);
         if self.settings_open {
             self.settings_history_draft = history_limit;
@@ -2776,6 +2917,41 @@ impl PejiApp {
                 self.set_status(format!("已保存：theme_color = {}", color.to_hex()), ctx);
             }
             Err(error) => self.settings_error = Some(error.to_string()),
+        }
+    }
+
+    fn settings_apply_thumbnails(&mut self, enabled: bool, ctx: &egui::Context) {
+        let Some(path) = self.config_path.clone() else {
+            self.config.general.thumbnails = enabled;
+            ctx.request_repaint();
+            return;
+        };
+        match set_thumbnails(&path, enabled) {
+            Ok(config) => {
+                self.apply_loaded_config(config, ctx);
+                self.settings_error = None;
+                self.set_status(format!("已保存：thumbnails = {enabled}"), ctx);
+            }
+            Err(error) => self.settings_error = Some(error.to_string()),
+        }
+    }
+
+    fn settings_apply_thumbnail_limit(&mut self, limit: usize, ctx: &egui::Context) {
+        let Some(path) = self.config_path.clone() else {
+            self.settings_error = Some("配置目录不可用".to_string());
+            self.settings_thumbnail_limit_draft = self.config.general.thumbnail_cache_limit;
+            return;
+        };
+        match set_thumbnail_cache_limit(&path, limit) {
+            Ok(config) => {
+                self.apply_loaded_config(config, ctx);
+                self.settings_error = None;
+                self.set_status(format!("已保存：thumbnail_cache_limit = {limit}"), ctx);
+            }
+            Err(error) => {
+                self.settings_error = Some(error.to_string());
+                self.settings_thumbnail_limit_draft = self.config.general.thumbnail_cache_limit;
+            }
         }
     }
 
@@ -3075,6 +3251,14 @@ impl PejiApp {
         {
             self.settings_apply_metadata_backup(backup, ctx);
         }
+        ui.add_space(4.0);
+        let mut thumbnails = self.config.general.thumbnails;
+        if ui
+            .checkbox(&mut thumbnails, "工具栏模式显示缩略图条")
+            .changed()
+        {
+            self.settings_apply_thumbnails(thumbnails, ctx);
+        }
         ui.add_space(8.0);
         ui.label("命令栏历史上限");
         let response = ui.add(
@@ -3089,6 +3273,21 @@ impl PejiApp {
         {
             let limit = self.settings_history_draft;
             self.settings_apply_history_limit(limit, ctx);
+        }
+        ui.add_space(8.0);
+        ui.label("缩略图内存缓存上限（不写磁盘）");
+        let response = ui.add(
+            egui::Slider::new(
+                &mut self.settings_thumbnail_limit_draft,
+                MIN_THUMBNAIL_CACHE_LIMIT..=MAX_THUMBNAIL_CACHE_LIMIT,
+            )
+            .text("张"),
+        );
+        if (response.drag_stopped() || (response.changed() && !response.dragged()))
+            && self.settings_thumbnail_limit_draft != self.config.general.thumbnail_cache_limit
+        {
+            let limit = self.settings_thumbnail_limit_draft;
+            self.settings_apply_thumbnail_limit(limit, ctx);
         }
         if let Some(path) = &self.config_path {
             ui.add_space(10.0);
@@ -3864,6 +4063,235 @@ impl PejiApp {
         });
     }
 
+    fn poll_thumbnails(&mut self, ctx: &egui::Context) {
+        let results: Vec<ThumbnailResult> = self.thumbnail_rx.try_iter().collect();
+        for result in results {
+            self.thumbnail_inflight
+                .remove(&(result.generation, result.path.clone()));
+            if result.generation != self.thumbnail_generation {
+                continue;
+            }
+            let entry = match result.outcome {
+                Ok(image) => ThumbnailEntry::Ready(ctx.load_texture(
+                    format!("peji-thumb-{}-{}", result.id, result.path.display()),
+                    to_color_image(&image),
+                    egui::TextureOptions::LINEAR,
+                )),
+                Err(_) => ThumbnailEntry::Failed,
+            };
+            self.thumbnail_cache.insert(result.path, entry);
+            ctx.request_repaint();
+        }
+    }
+
+    fn request_thumbnail_jobs(&mut self, range: Range<usize>, ctx: &egui::Context) {
+        let paths: Vec<PathBuf> = range
+            .filter_map(|index| self.playlist.files().get(index).cloned())
+            .collect();
+        for path in paths {
+            if self.thumbnail_inflight.len() >= MAX_CONCURRENT_THUMBNAIL_JOBS {
+                break;
+            }
+            let key = (self.thumbnail_generation, path.clone());
+            if self.thumbnail_cache.contains_key(&path) || self.thumbnail_inflight.contains(&key) {
+                continue;
+            }
+            let job_id = self.next_thumbnail_job_id;
+            self.next_thumbnail_job_id = self.next_thumbnail_job_id.wrapping_add(1);
+            let generation = self.thumbnail_generation;
+            let sender = self.thumbnail_tx.clone();
+            let repaint_ctx = ctx.clone();
+            self.thumbnail_inflight.insert(key);
+            let result_path = path.clone();
+            std::thread::spawn(move || {
+                let outcome = generate_thumbnail(&path, THUMBNAIL_MAX_SIZE);
+                let _ = sender.send(ThumbnailResult {
+                    id: job_id,
+                    generation,
+                    path: result_path,
+                    outcome,
+                });
+                repaint_ctx.request_repaint();
+            });
+        }
+    }
+
+    fn draw_thumbnail_strip(&mut self, ui: &mut egui::Ui) {
+        let total = self.playlist.len();
+        if total == 0 {
+            return;
+        }
+        let accent = accent_color(self.config.general.theme_color);
+        let current_index = self.playlist.current_index();
+        let mut clicked: Option<usize> = None;
+        let mut scroll_x = 0.0_f32;
+        let mut viewport_width = self.thumbnail_viewport_width;
+
+        let scroll_override = if self.thumbnail_scroll_to_current {
+            self.thumbnail_scroll_to_current = false;
+            current_index.map(|index| {
+                let viewport = self.thumbnail_viewport_width.max(1.0);
+                let target_center =
+                    index as f32 * THUMBNAIL_ITEM_PITCH - (viewport - THUMBNAIL_DISPLAY_SIZE) * 0.5;
+                target_center.max(0.0)
+            })
+        } else {
+            None
+        };
+
+        {
+            let files = self.playlist.files();
+            let cache = &mut self.thumbnail_cache;
+            let mut scroll_area = egui::ScrollArea::horizontal()
+                .id_salt("peji_thumbnail_strip")
+                .auto_shrink([false, true])
+                .max_height(THUMBNAIL_STRIP_HEIGHT);
+            if let Some(offset) = scroll_override {
+                scroll_area = scroll_area.horizontal_scroll_offset(offset);
+            }
+            egui::Panel::bottom("peji_thumbnail_strip").show(ui, |ui| {
+                egui::Frame::NONE
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(egui::Margin::symmetric(4, 4))
+                    .show(ui, |ui| {
+                        let output = scroll_area.show_viewport(ui, |ui, viewport| {
+                            let content_width = 8.0 + total as f32 * THUMBNAIL_ITEM_PITCH;
+                            let content_height = THUMBNAIL_STRIP_HEIGHT - 14.0;
+                            let (content_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(
+                                    content_width.max(viewport.width()).max(1.0),
+                                    content_height.max(1.0),
+                                ),
+                                egui::Sense::hover(),
+                            );
+                            let range = visible_thumbnail_range(
+                                total,
+                                viewport.min.x,
+                                viewport.width(),
+                                THUMBNAIL_ITEM_PITCH,
+                                THUMBNAIL_OVERSCAN,
+                            );
+                            for index in range {
+                                let Some(path) = files.get(index) else {
+                                    continue;
+                                };
+                                let item_size = egui::vec2(
+                                    THUMBNAIL_DISPLAY_SIZE,
+                                    THUMBNAIL_DISPLAY_SIZE,
+                                );
+                                let item_pos = content_rect.min
+                                    + egui::vec2(
+                                        4.0 + index as f32 * THUMBNAIL_ITEM_PITCH,
+                                        (content_rect.height() - THUMBNAIL_DISPLAY_SIZE) * 0.5,
+                                    );
+                                let item_rect = egui::Rect::from_min_size(item_pos, item_size);
+                                let response = ui.interact(
+                                    item_rect.expand(2.0),
+                                    ui.scope_id().with(("peji_thumbnail", index)),
+                                    egui::Sense::click(),
+                                );
+                                let painter = ui.painter();
+                                painter.rect_filled(
+                                    item_rect,
+                                    egui::CornerRadius::same(6),
+                                    ui.visuals().extreme_bg_color,
+                                );
+                                match cache.get(path) {
+                                    Some(ThumbnailEntry::Ready(texture)) => {
+                                        let tex_size = texture.resolution_vec2();
+                                        let scale = (THUMBNAIL_DISPLAY_SIZE / tex_size.x.max(1.0))
+                                            .min(
+                                                THUMBNAIL_DISPLAY_SIZE
+                                                    / tex_size.y.max(1.0),
+                                            );
+                                        let draw_size = (tex_size * scale).max(egui::vec2(1.0, 1.0));
+                                        let image_rect = egui::Rect::from_center_size(
+                                            item_rect.center(),
+                                            draw_size,
+                                        );
+                                        painter.image(
+                                            texture.id(),
+                                            image_rect,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+                                    Some(ThumbnailEntry::Failed) => {
+                                        paint_thumbnail_placeholder(
+                                            painter,
+                                            item_rect,
+                                            true,
+                                            ui.visuals().weak_text_color(),
+                                        );
+                                    }
+                                    None => {
+                                        paint_thumbnail_placeholder(
+                                            painter,
+                                            item_rect,
+                                            false,
+                                            ui.visuals().weak_text_color(),
+                                        );
+                                    }
+                                }
+                                let is_current = current_index == Some(index);
+                                if is_current {
+                                    painter.rect_stroke(
+                                        item_rect.expand(2.0),
+                                        egui::CornerRadius::same(7),
+                                        egui::Stroke::new(2.5, accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                } else if response.hovered() {
+                                    painter.rect_stroke(
+                                        item_rect.expand(2.0),
+                                        egui::CornerRadius::same(7),
+                                        egui::Stroke::new(1.0, accent),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if response.clicked() {
+                                    clicked = Some(index);
+                                }
+                                let file_name = path
+                                    .file_name()
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_default();
+                                response.on_hover_text(format!(
+                                    "{} / {} · {file_name}",
+                                    index + 1,
+                                    total
+                                ));
+                            }
+                        });
+                        scroll_x = output.state.clamped_offset().x;
+                        viewport_width = output.inner_rect.width();
+                    });
+            });
+        }
+        self.thumbnail_viewport_width = viewport_width;
+        if let Some(index) = clicked
+            && self.ensure_no_pending_metadata_edit(ui.ctx())
+            && self.playlist.go_to(index + 1).is_some()
+        {
+            self.load_current(ui.ctx());
+            if let Some(summary) = self.playlist_summary() {
+                self.set_status(summary, ui.ctx());
+            }
+        }
+        let range = thumbnail_load_range(
+            total,
+            scroll_x,
+            viewport_width,
+            THUMBNAIL_ITEM_PITCH,
+            THUMBNAIL_OVERSCAN,
+            self.config.general.thumbnail_cache_limit,
+        );
+        self.request_thumbnail_jobs(range, ui.ctx());
+    }
+
     fn draw_status_bar(&self, ui: &mut egui::Ui) {
         let accent = accent_color(self.config.general.theme_color);
         egui::Panel::bottom("peji_status_bar").show(ui, |ui| {
@@ -4120,6 +4548,13 @@ impl PejiApp {
         }
 
         for (action, bindings) in binding_table {
+            if action == Action::ClearSelection
+                && self.context_menu_open
+                && ui.input(|input| input.key_pressed(egui::Key::Escape))
+            {
+                // Let the open context menu consume Escape to close itself.
+                continue;
+            }
             let mut triggered = false;
             for binding in &bindings {
                 if action == Action::ToggleToolbar
@@ -4169,6 +4604,7 @@ impl PejiApp {
             let image_size = self.image.as_ref().map(|image| image.size);
             let mut selection_finished = false;
             let mut pending_ocr_selection: Option<DocRect> = None;
+            let mut pending_context_action: Option<ContextMenuAction> = None;
 
             if let Some(size) = image_size
                 && valid_view
@@ -4205,6 +4641,51 @@ impl PejiApp {
                     ui.scope_id().with("viewport"),
                     egui::Sense::click_and_drag(),
                 );
+
+                let menu_state = ContextMenuState {
+                    has_selection: self.text_selection.selection_rect().is_some(),
+                    ocr_enabled: self.ocr.as_ref().is_some_and(|service| service.enabled()),
+                };
+                let menu_entries: Vec<(peji_core::ContextMenuItem, String)> =
+                    context_menu_items(menu_state)
+                        .into_iter()
+                        .map(|item| {
+                            let shortcut = match item.action {
+                                ContextMenuAction::CopySelection => {
+                                    self.shortcut_hint(Action::Copy)
+                                }
+                                ContextMenuAction::OcrSelection => "/ocr".to_string(),
+                                ContextMenuAction::Metadata => "/meta".to_string(),
+                                ContextMenuAction::FitToWindow => {
+                                    self.shortcut_hint(Action::FitToWindow)
+                                }
+                                ContextMenuAction::ActualSize => {
+                                    self.shortcut_hint(Action::ActualSize)
+                                }
+                                ContextMenuAction::Rotate => self.shortcut_hint(Action::Rotate),
+                                ContextMenuAction::ToggleFullscreen => {
+                                    self.shortcut_hint(Action::ToggleFullscreen)
+                                }
+                                ContextMenuAction::Settings => self.shortcut_hint(Action::Settings),
+                            };
+                            (item, shortcut)
+                        })
+                        .collect();
+                response.context_menu(|ui| {
+                    ui.set_min_width(260.0);
+                    for (item, shortcut) in &menu_entries {
+                        let mut label = item.action.label().to_string();
+                        if let Some(reason) = item.disabled_reason {
+                            label.push_str(&format!("（{reason}）"));
+                        }
+                        let button = egui::Button::new(label).shortcut_text(shortcut.clone());
+                        if ui.add_enabled(item.enabled, button).clicked() {
+                            pending_context_action = Some(item.action);
+                            ui.close();
+                        }
+                    }
+                });
+                self.context_menu_open = response.context_menu_opened();
 
                 if response.double_clicked_by(egui::PointerButton::Primary) {
                     self.pending_commands.push(Command::FitToWindow);
@@ -4341,6 +4822,9 @@ impl PejiApp {
             }
             if let Some(rect) = pending_ocr_selection {
                 self.start_ocr_request(rect, ui.ctx());
+            }
+            if let Some(action) = pending_context_action {
+                self.apply_context_menu_action(action, ui.ctx());
             }
 
             let ocr_enabled = self.ocr.as_ref().is_some_and(|service| service.enabled());
@@ -4627,6 +5111,50 @@ impl PejiApp {
             });
     }
 
+    fn draw_drop_hover_border(&self, ctx: &egui::Context) {
+        let rect = ctx.content_rect();
+        let color = accent_color(self.config.general.theme_color);
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("peji_drop_hover_border"),
+        ));
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, with_alpha(color, 0.08));
+        painter.rect_stroke(
+            rect.shrink(4.0),
+            egui::CornerRadius::same(6),
+            egui::Stroke::new(4.0, color),
+            egui::StrokeKind::Inside,
+        );
+        let label = "松开以打开文件";
+        let label_offset = if self.toolbar_mode.is_toolbar() {
+            84.0
+        } else {
+            34.0
+        };
+        let label_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.center().x, rect.top() + label_offset),
+            egui::vec2(196.0, 34.0),
+        );
+        painter.rect_filled(
+            label_rect,
+            egui::CornerRadius::same(17),
+            ctx.global_style().visuals.window_fill,
+        );
+        painter.rect_stroke(
+            label_rect,
+            egui::CornerRadius::same(17),
+            egui::Stroke::new(1.5, color),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            label_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(15.0),
+            color,
+        );
+    }
+
     fn draw_minimal_overlays(&self, ui: &egui::Ui) {
         if self.toolbar_mode.is_toolbar() {
             return;
@@ -4879,6 +5407,44 @@ fn paint_toolbar_icon(
     }
 }
 
+fn paint_thumbnail_placeholder(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    failed: bool,
+    color: egui::Color32,
+) {
+    let stroke = egui::Stroke::new(1.5, color);
+    let inner = rect.shrink(12.0);
+    painter.rect_stroke(
+        inner,
+        egui::CornerRadius::same(4),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    let base_y = inner.bottom() - 6.0;
+    let peak_left = egui::pos2(inner.left() + 4.0, base_y);
+    let peak_mid = egui::pos2(inner.center().x - 2.0, inner.top() + inner.height() * 0.35);
+    let peak_right = egui::pos2(inner.right() - 4.0, base_y);
+    painter.add(egui::Shape::line(
+        vec![peak_left, peak_mid, egui::pos2(inner.center().x + 2.0, base_y - 5.0), peak_right],
+        stroke,
+    ));
+    painter.circle_stroke(
+        egui::pos2(inner.right() - 7.0, inner.top() + 7.0),
+        2.0,
+        stroke,
+    );
+    if failed {
+        painter.line_segment(
+            [
+                egui::pos2(rect.left() + 8.0, rect.bottom() - 8.0),
+                egui::pos2(rect.right() - 8.0, rect.top() + 8.0),
+            ],
+            egui::Stroke::new(2.0, color),
+        );
+    }
+}
+
 fn scan_directory(path: &Path) -> Vec<PathBuf> {
     let Some(parent) = path.parent() else {
         return Vec::new();
@@ -4935,6 +5501,20 @@ impl eframe::App for PejiApp {
         self.poll_ocr_worker(&ctx);
         self.poll_metadata_loader();
         self.poll_writeback_worker(&ctx);
+        self.poll_thumbnails(&ctx);
+
+        let dropped_paths: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        let drop_hovering = ctx.input(|input| !input.raw.hovered_files.is_empty());
+        if !dropped_paths.is_empty() {
+            self.handle_dropped_paths(&dropped_paths, &ctx);
+        }
 
         if !self.settings_open {
             self.handle_command_bar_input(ui);
@@ -4953,6 +5533,9 @@ impl eframe::App for PejiApp {
         if self.toolbar_mode.is_toolbar() {
             self.draw_top_toolbar(ui);
             self.draw_status_bar(ui);
+            if self.config.general.thumbnails {
+                self.draw_thumbnail_strip(ui);
+            }
         } else {
             self.update_minimal_reveal(&ctx, dt);
         }
@@ -4969,6 +5552,9 @@ impl eframe::App for PejiApp {
         self.draw_help_panel(ui);
         self.draw_settings(ui);
         self.draw_location_overlay(ui);
+        if drop_hovering {
+            self.draw_drop_hover_border(&ctx);
+        }
     }
 }
 

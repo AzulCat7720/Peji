@@ -92,6 +92,52 @@ pub fn load_raster(path: &Path) -> Result<DecodedImage, LoadError> {
     })
 }
 
+/// Decode a raster image and downscale it into a square-bounded thumbnail.
+pub fn load_raster_thumbnail(path: &Path, max_size: u32) -> Result<DecodedImage, LoadError> {
+    let path_buf = path.to_path_buf();
+    let reader = match ImageReader::open(path) {
+        Ok(reader) => reader,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LoadError::NotFound(path_buf));
+        }
+        Err(source) => {
+            return Err(LoadError::Io {
+                path: path_buf,
+                source,
+            });
+        }
+    };
+    let reader = reader
+        .with_guessed_format()
+        .map_err(|source| LoadError::Io {
+            path: path_buf.clone(),
+            source,
+        })?;
+    let dynamic = reader.decode().map_err(|source| LoadError::Decode {
+        path: path_buf,
+        source,
+    })?;
+    let rgba = dynamic.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let max_size = max_size.max(1);
+    if width <= max_size && height <= max_size {
+        return Ok(DecodedImage {
+            width,
+            height,
+            rgba: rgba.into_raw(),
+        });
+    }
+    let scale = f64::from(max_size) / f64::from(width.max(height));
+    let target_width = ((f64::from(width) * scale).ceil() as u32).max(1);
+    let target_height = ((f64::from(height) * scale).ceil() as u32).max(1);
+    let thumbnail = image::imageops::thumbnail(&rgba, target_width, target_height);
+    Ok(DecodedImage {
+        width: thumbnail.width(),
+        height: thumbnail.height(),
+        rgba: thumbnail.into_raw(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

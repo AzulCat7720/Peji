@@ -138,6 +138,22 @@ pub fn load_pdf_document(
     Ok((source, render))
 }
 
+/// Open a PDF and render a first-page thumbnail bounded by `max_size` px.
+pub fn render_pdf_thumbnail(path: &Path, max_size: u32) -> Result<DecodedImage, PdfError> {
+    if max_size == 0 {
+        return Err(PdfError::Render {
+            reason: "invalid thumbnail size 0".to_string(),
+        });
+    }
+    let source = load_pdf_source(path)?;
+    let size = source.page_sizes.first().copied().ok_or_else(|| PdfError::Render {
+        reason: "PDF has no pages".to_string(),
+    })?;
+    let scale = f64::from(max_size) / size.width.max(size.height);
+    let render = render_pdf_page(&source, 1, scale.max(0.01))?;
+    Ok(render.image)
+}
+
 /// Read and open a PDF document without rasterizing a page.
 pub(crate) fn load_pdf_source(path: &Path) -> Result<Arc<PdfSource>, PdfError> {
     let path_buf = path.to_path_buf();

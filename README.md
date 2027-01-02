@@ -1,6 +1,6 @@
 # Peji
 
-面向 **Windows + Linux + macOS** 的轻量 Rust 图片查看器，当前处于 v0.1 轻量端 MVP。macOS 目前仅通过 CI 编译/测试验证，尚未经过实机测试。
+面向 **Windows + Linux + macOS** 的轻量 Rust 图片查看器，当前版本 v0.5.0（轻量端 MVP）。macOS 目前仅通过 CI 编译/测试验证，尚未经过实机测试。
 
 >项目建设中...
 >
@@ -10,7 +10,7 @@
 
 <img width="100%" height="100%" alt="Peji_01" src="https://github.com/user-attachments/assets/34fdb369-02b7-4e44-a4b8-84e14483b7c1" />
 
-## 当前功能（v0.1）
+## 当前功能（v0.5.0）
 
 - Tier 1 位图查看：PNG / JPEG / WebP
 - 静态 SVG / SVGZ 查看（`resvg`，缩放防抖后按目标分辨率重渲染）
@@ -77,5 +77,6 @@ Peji 使用纯 Rust 推理运行时 `rten` 直接加载官方 PaddlePaddle PP-OC
 
 ## 文档
 
+- [CHANGELOG.md](CHANGELOG.md)：版本更新记录
 - [ROADMAP.md](ROADMAP.md)：版本路线与阶段规划
 - [AGENTS.md](AGENTS.md)：工程规范、范围锁与架构红线

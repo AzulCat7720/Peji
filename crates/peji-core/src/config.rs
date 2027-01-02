@@ -283,11 +283,12 @@ pub enum Action {
     ClearSelection,
     Settings,
     ToggleToolbar,
+    ToggleFullscreen,
     Quit,
 }
 
 impl Action {
-    pub const ALL: [Action; 13] = [
+    pub const ALL: [Action; 14] = [
         Action::NextFile,
         Action::PrevFile,
         Action::CommandBar,
@@ -300,6 +301,7 @@ impl Action {
         Action::ClearSelection,
         Action::Settings,
         Action::ToggleToolbar,
+        Action::ToggleFullscreen,
         Action::Quit,
     ];
 
@@ -317,6 +319,7 @@ impl Action {
             Self::ClearSelection => "clear_selection",
             Self::Settings => "settings",
             Self::ToggleToolbar => "toggle_toolbar",
+            Self::ToggleFullscreen => "toggle_fullscreen",
             Self::Quit => "quit",
         }
     }
@@ -335,6 +338,7 @@ impl Action {
             "clear_selection" => Some(Self::ClearSelection),
             "settings" => Some(Self::Settings),
             "toggle_toolbar" | "toggle_toolbar_mode" => Some(Self::ToggleToolbar),
+            "toggle_fullscreen" | "fullscreen" => Some(Self::ToggleFullscreen),
             "quit" => Some(Self::Quit),
             _ => None,
         }
@@ -357,7 +361,8 @@ impl Action {
             | Self::ZoomIn
             | Self::ZoomOut
             | Self::Settings
-            | Self::ToggleToolbar => None,
+            | Self::ToggleToolbar
+            | Self::ToggleFullscreen => None,
         }
     }
 }
@@ -387,6 +392,9 @@ impl BindingSource {
 pub const DEFAULT_HISTORY_LIMIT: usize = 500;
 pub const MIN_HISTORY_LIMIT: usize = 1;
 pub const MAX_HISTORY_LIMIT: usize = 5000;
+pub const DEFAULT_THUMBNAIL_CACHE_LIMIT: usize = 200;
+pub const MIN_THUMBNAIL_CACHE_LIMIT: usize = 1;
+pub const MAX_THUMBNAIL_CACHE_LIMIT: usize = 2000;
 
 /// Settings under `[general]`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -400,6 +408,10 @@ pub struct GeneralSettings {
     pub theme_mode: ThemeMode,
     /// Accent color as `#RRGGBB`.
     pub theme_color: ThemeColor,
+    /// Whether the toolbar-mode thumbnail strip is shown.
+    pub thumbnails: bool,
+    /// Maximum number of in-memory thumbnail cache entries.
+    pub thumbnail_cache_limit: usize,
 }
 
 impl Default for GeneralSettings {
@@ -409,6 +421,8 @@ impl Default for GeneralSettings {
             toolbar_mode: ToolbarMode::Minimal,
             theme_mode: ThemeMode::Dark,
             theme_color: ThemeColor::DEFAULT,
+            thumbnails: true,
+            thumbnail_cache_limit: DEFAULT_THUMBNAIL_CACHE_LIMIT,
         }
     }
 }
@@ -434,6 +448,7 @@ pub fn default_bindings() -> BTreeMap<Action, Vec<KeyBinding>> {
     map.insert(Action::ClearSelection, vec![parse("Escape")]);
     map.insert(Action::Settings, vec![parse("Ctrl+Comma")]);
     map.insert(Action::ToggleToolbar, vec![parse("Alt")]);
+    map.insert(Action::ToggleFullscreen, vec![parse("F11")]);
     map.insert(Action::Quit, Vec::new());
     map
 }
@@ -713,6 +728,24 @@ impl LoadedConfig {
                 "user"
             }
         ));
+        out.push_str(&format!(
+            "thumbnails = {} ({})\n",
+            self.general.thumbnails,
+            if self.general.thumbnails == default_general.thumbnails {
+                "default"
+            } else {
+                "user"
+            }
+        ));
+        out.push_str(&format!(
+            "thumbnail_cache_limit = {} ({})\n",
+            self.general.thumbnail_cache_limit,
+            if self.general.thumbnail_cache_limit == default_general.thumbnail_cache_limit {
+                "default"
+            } else {
+                "user"
+            }
+        ));
         out.push_str("[keybindings]\n");
         for action in Action::ALL {
             let bindings = self.keybindings.bindings_for(action);
@@ -838,6 +871,19 @@ pub fn load_config(path: &Path) -> Result<LoadedConfig, ConfigError> {
                     message: format!(
                         "history_limit must be between {MIN_HISTORY_LIMIT} and {MAX_HISTORY_LIMIT}, got {}",
                         settings.history_limit
+                    ),
+                });
+            }
+            if !(MIN_THUMBNAIL_CACHE_LIMIT..=MAX_THUMBNAIL_CACHE_LIMIT)
+                .contains(&settings.thumbnail_cache_limit)
+            {
+                return Err(ConfigError::Invalid {
+                    path: path.to_path_buf(),
+                    line: find_entry_line(&source, "general", "thumbnail_cache_limit"),
+                    item: "general.thumbnail_cache_limit".to_string(),
+                    message: format!(
+                        "thumbnail_cache_limit must be between {MIN_THUMBNAIL_CACHE_LIMIT} and {MAX_THUMBNAIL_CACHE_LIMIT}, got {}",
+                        settings.thumbnail_cache_limit
                     ),
                 });
             }
@@ -1280,6 +1326,10 @@ toolbar_mode = "minimal"
 theme_mode = "dark"
 # Accent color in #RRGGBB hex.
 theme_color = "#2096A5"
+# Show the thumbnail strip above the status bar in toolbar mode.
+thumbnails = true
+# Maximum number of in-memory thumbnails cached (no disk cache).
+thumbnail_cache_limit = 200
 
 [keybindings]
 # Action names map to a key binding string or an array of binding strings.
@@ -1291,6 +1341,7 @@ prev_file = {prev_file}
 command_bar = {command_bar}
 settings = {settings}
 toggle_toolbar = {toggle_toolbar}
+toggle_fullscreen = {toggle_fullscreen}
 copy = {copy}
 zoom_in = {zoom_in}
 zoom_out = {zoom_out}
@@ -1317,6 +1368,7 @@ backup = true
         command_bar = fmt_action(Action::CommandBar),
         settings = fmt_action(Action::Settings),
         toggle_toolbar = fmt_action(Action::ToggleToolbar),
+        toggle_fullscreen = fmt_action(Action::ToggleFullscreen),
         copy = fmt_action(Action::Copy),
         zoom_in = fmt_action(Action::ZoomIn),
         zoom_out = fmt_action(Action::ZoomOut),
@@ -1656,6 +1708,40 @@ pub fn set_theme_color(path: &Path, color: ThemeColor) -> Result<LoadedConfig, C
             general,
             "theme_color",
             toml_edit::Value::from(color.to_hex().as_str()),
+        );
+        Ok(())
+    })?;
+    load_config(path)
+}
+
+/// Update `[general].thumbnails` in-place and return the effective config.
+pub fn set_thumbnails(path: &Path, enabled: bool) -> Result<LoadedConfig, ConfigError> {
+    edit_config_document(path, |doc, path| {
+        let general = ensure_table(doc.as_table_mut(), "general", path)?;
+        set_table_value(general, "thumbnails", toml_edit::Value::from(enabled));
+        Ok(())
+    })?;
+    load_config(path)
+}
+
+/// Update `[general].thumbnail_cache_limit` in-place and return the effective config.
+pub fn set_thumbnail_cache_limit(path: &Path, limit: usize) -> Result<LoadedConfig, ConfigError> {
+    if !(MIN_THUMBNAIL_CACHE_LIMIT..=MAX_THUMBNAIL_CACHE_LIMIT).contains(&limit) {
+        return Err(ConfigError::Invalid {
+            path: path.to_path_buf(),
+            line: None,
+            item: "general.thumbnail_cache_limit".to_string(),
+            message: format!(
+                "thumbnail_cache_limit must be between {MIN_THUMBNAIL_CACHE_LIMIT} and {MAX_THUMBNAIL_CACHE_LIMIT}, got {limit}"
+            ),
+        });
+    }
+    edit_config_document(path, |doc, path| {
+        let general = ensure_table(doc.as_table_mut(), "general", path)?;
+        set_table_value(
+            general,
+            "thumbnail_cache_limit",
+            toml_edit::Value::from(limit as i64),
         );
         Ok(())
     })?;
@@ -2674,6 +2760,46 @@ backup = false
         assert!(show.contains("theme_mode = \"light\" (user)"), "show:\n{show}");
         assert!(show.contains("theme_color = \"#1234AB\" (user)"), "show:\n{show}");
         assert!(show.contains("history_limit = 10 (user)"), "show:\n{show}");
+    }
+
+    #[test]
+    fn fullscreen_defaults_to_f11_and_thumbnails_config_persists() {
+        let defaults = LoadedConfig::default();
+        let f11 = KeyBinding::parse("F11").expect("parse F11");
+        assert_eq!(
+            defaults.keybindings.action_for(&f11),
+            Some(Action::ToggleFullscreen)
+        );
+        assert_eq!(Action::ToggleFullscreen.to_command(), None);
+        assert!(defaults.general.thumbnails);
+        assert_eq!(
+            defaults.general.thumbnail_cache_limit,
+            DEFAULT_THUMBNAIL_CACHE_LIMIT
+        );
+        let rendered = render_default_config_toml();
+        assert!(rendered.contains("toggle_fullscreen = \"F11\""));
+        assert!(rendered.contains("thumbnails = true"));
+        assert!(rendered.contains("thumbnail_cache_limit = 200"));
+
+        let dir = TempDir::new("thumbnails-config");
+        let path = dir.file("# keep\n[general]\nthumbnails = true\n");
+        let config = set_thumbnails(&path, false).expect("disable thumbnails");
+        assert!(!config.general.thumbnails);
+        let config =
+            set_thumbnail_cache_limit(&path, 42).expect("set thumbnail cache limit");
+        assert_eq!(config.general.thumbnail_cache_limit, 42);
+        let recovered = load_config(&path).expect("recover config");
+        assert!(!recovered.general.thumbnails);
+        assert_eq!(recovered.general.thumbnail_cache_limit, 42);
+        let show = recovered.show_text(Some(&path));
+        assert!(show.contains("thumbnails = false (user)"), "show:\n{show}");
+        assert!(show.contains("thumbnail_cache_limit = 42 (user)"), "show:\n{show}");
+
+        let error = set_thumbnail_cache_limit(&path, 0).unwrap_err().to_string();
+        assert!(error.contains("thumbnail_cache_limit"), "error: {error}");
+        let bad = dir.file("[general]\nthumbnail_cache_limit = 0\n");
+        let error = load_config(&bad).unwrap_err().to_string();
+        assert!(error.contains("thumbnail_cache_limit"), "error: {error}");
     }
 
     #[test]

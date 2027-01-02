@@ -7,6 +7,8 @@ mod appearance;
 mod command;
 mod command_bar;
 mod config;
+mod context_menu;
+mod drop_files;
 mod input;
 mod metadata;
 mod metadata_edit;
@@ -16,6 +18,7 @@ mod page;
 mod pdf_text;
 mod playlist;
 mod text_selection;
+mod thumbnails;
 mod viewport;
 
 pub use appearance::{
@@ -33,12 +36,18 @@ pub use command_bar::{
 };
 pub use config::{
     Action, AliasMap, BindingSource, ConfigError, ConfigWarning, DEFAULT_HISTORY_LIMIT,
-    GeneralSettings, KeyBinding, KeyCode, LoadedConfig, MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT,
+    DEFAULT_THUMBNAIL_CACHE_LIMIT, GeneralSettings, KeyBinding, KeyCode, LoadedConfig,
+    MAX_HISTORY_LIMIT, MAX_THUMBNAIL_CACHE_LIMIT, MIN_HISTORY_LIMIT, MIN_THUMBNAIL_CACHE_LIMIT,
     ResolvedKeybindings, default_bindings, keybinding_conflict, load_config,
     parse_command_bar_with_aliases, remove_alias, render_default_config_toml, reset_all_keybindings,
     reset_keybinding, save_alias, set_history_limit, set_keybinding, set_metadata_backup,
-    set_theme_color, set_theme_mode, set_toolbar_mode, write_default_config,
+    set_theme_color, set_theme_mode, set_thumbnail_cache_limit, set_thumbnails,
+    set_toolbar_mode, write_default_config,
 };
+pub use context_menu::{
+    ContextMenuAction, ContextMenuItem, ContextMenuState, context_menu_items,
+};
+pub use drop_files::{DropError, DroppedOpen, resolve_dropped_paths};
 pub use input::ModifierTapTracker;
 pub use metadata::{
     ExifInfo, FileBasicInfo, FileMetadata, GpsInfo, IptcInfo, MAX_METADATA_BLOCK_BYTES,
@@ -70,5 +79,8 @@ pub use pdf_text::{
 pub use playlist::{Playlist, TIER1_EXTENSIONS, is_tier1_path, natural_cmp};
 pub use text_selection::{
     TextSelection, assemble_text_in_reading_order, view_to_doc,
+};
+pub use thumbnails::{
+    LARGE_DIRECTORY_THRESHOLD, ThumbnailCache, thumbnail_load_range, visible_thumbnail_range,
 };
 pub use viewport::{MAX_SCALE, MIN_SCALE, Rotation, ViewRect, Viewport, ViewportOutput};

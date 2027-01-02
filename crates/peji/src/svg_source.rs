@@ -310,6 +310,65 @@ pub fn rasterize_svg_bytes(
     })
 }
 
+/// Parse and render an SVG/SVGZ file into a bounded thumbnail, preserving
+/// aspect ratio without rasterizing the full-size document first.
+pub fn render_svg_thumbnail(path: &Path, max_size: u32) -> Result<DecodedImage, SvgError> {
+    if max_size == 0 {
+        return Err(SvgError::Render {
+            reason: "invalid thumbnail size 0".to_string(),
+        });
+    }
+    let path_buf = path.to_path_buf();
+    let data = match std::fs::read(path) {
+        Ok(data) => data,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SvgError::NotFound(path_buf));
+        }
+        Err(source) => {
+            return Err(SvgError::Io {
+                path: path_buf,
+                source,
+            });
+        }
+    };
+    if data.is_empty() {
+        return Err(SvgError::Empty(path_buf));
+    }
+    let resources_dir = std::fs::canonicalize(path)
+        .ok()
+        .and_then(|canonical| canonical.parent().map(Path::to_path_buf))
+        .or_else(|| {
+            path.parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+        });
+    let tree = parse_svg_data(&data, resources_dir.as_deref()).map_err(|error| error.with_path(path))?;
+    let tree_size = tree.size();
+    if tree_size.width() <= 0.0 || tree_size.height() <= 0.0 {
+        return Err(SvgError::Invalid {
+            path: None,
+            reason: "invalid SVG size".to_string(),
+        }
+        .with_path(path));
+    }
+    let scale = max_size as f32 / tree_size.width().max(tree_size.height());
+    let width = ((tree_size.width() * scale).ceil() as u32).max(1).min(max_size);
+    let height = ((tree_size.height() * scale).ceil() as u32).max(1).min(max_size);
+    let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or_else(|| SvgError::Render {
+        reason: format!("could not allocate {width} x {height} pixel buffer"),
+    })?;
+    let transform = tiny_skia::Transform::from_scale(
+        width as f32 / tree_size.width(),
+        height as f32 / tree_size.height(),
+    );
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Ok(DecodedImage {
+        width,
+        height,
+        rgba: pixmap.take_demultiplied(),
+    })
+}
+
 /// Rasterize an already parsed SVG document at `desired_scale` pixels per doc unit.
 pub fn render_svg_document(
     document: &SvgDocument,

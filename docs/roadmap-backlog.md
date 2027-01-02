@@ -3,7 +3,7 @@
 > 用途：把所有好想法安全地存放在这里，避免打断当前轻量端 MVP 的开发节奏。
 > 规则：每条待办必须写明 **触发条件**——条件未满足前，不插队进当前任务。
 
-## Current（当前主线：轻量端 v0.1）
+## Current（当前主线：轻量端 v0.5.0）
 - [ ] Workspace 脚手架、`core-types`（`DocSpace`、`TextSpan`、`Command`、`Capability`）
 - [ ] `peji-core` 无 UI 交互内核（视口缩放/平移/旋转、基础命中测试、命令解析）
 - [ ] Win + Linux 轻量 GUI 壳（`egui` / `eframe`）+ Tier 1 位图查看
