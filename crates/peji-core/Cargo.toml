@@ -19,3 +19,13 @@ sha2 = "0.10"
 # `onnx_format` loads official PaddlePaddle `.onnx` models directly without
 # ONNX Runtime or any C++ dynamic library.
 rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
+# Pure-Rust, read-only metadata slice. `kamadak-exif` handles EXIF inside
+# JPEG/PNG/WebP with partial-recovery (`continue_on_error`); `roxmltree` is a
+# small read-only XML DOM for XMP RDF and SVG metadata; `imagesize` probes
+# dimensions from headers without decoding pixels; `flate2` (rust_backend)
+# decompresses compressed PNG XMP iTXt and SVGZ with a strict output cap.
+# No external binaries (exiftool) and no write-side dependencies are pulled in.
+kamadak-exif = "0.6"
+roxmltree = "0.21"
+imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "webp"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

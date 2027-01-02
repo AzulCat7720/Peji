@@ -4,6 +4,7 @@
 //! parsing. It has no dependency on egui/eframe or any other GUI library.
 
 mod command;
+mod metadata;
 pub mod ocr;
 mod page;
 mod pdf_text;
@@ -12,8 +13,12 @@ mod text_selection;
 mod viewport;
 
 pub use command::{
-    CommandBarCommand, CommandParseError, OcrCommand, parse_command, parse_command_bar,
-    parse_ocr_command,
+    CommandBarCommand, CommandParseError, MetaCommand, OcrCommand, parse_command,
+    parse_command_bar, parse_meta_command, parse_ocr_command,
+};
+pub use metadata::{
+    ExifInfo, FileBasicInfo, FileMetadata, GpsInfo, IptcInfo, MAX_METADATA_BLOCK_BYTES,
+    MetadataError, MetadataField, MetadataSection, XmpInfo, parse_metadata, read_metadata,
 };
 pub use ocr::{
     CroppedOcrRegion, DEFAULT_OCR_CONFIDENCE_THRESHOLD, FakeOcrBackend, OcrBackend,

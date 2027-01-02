@@ -1,5 +1,6 @@
 mod fonts;
 mod image_source;
+mod metadata_worker;
 mod ocr_worker;
 mod pdf_source;
 mod platform;
@@ -16,14 +17,15 @@ use std::time::{Duration, Instant};
 use core_types::{Command, DocPoint, DocRect, DocSize, DocToViewMatrix, TextSpan, ViewPoint};
 use eframe::egui;
 use image_source::{DecodedImage, load_raster};
+use metadata_worker::MetadataLoader;
+use ocr_worker::{OcrJobResult, OcrWorker};
 use pdf_source::{
     INITIAL_PDF_SCALE, PdfSource, extract_pdf_page_text, is_pdf_path, load_pdf_document,
     render_pdf_page,
 };
-use ocr_worker::{OcrJobResult, OcrWorker};
 use peji_core::{
-    CommandBarCommand, OcrCommand, OcrError, OcrService, PageCursor, Playlist, TextSelection,
-    Viewport, crop_doc_region, parse_command_bar, view_to_doc,
+    CommandBarCommand, FileMetadata, MetaCommand, OcrCommand, OcrError, OcrService, PageCursor,
+    Playlist, TextSelection, Viewport, crop_doc_region, parse_command_bar, view_to_doc,
 };
 use render_plan::plan_render;
 use svg_source::{
@@ -31,7 +33,7 @@ use svg_source::{
 };
 
 const COMMAND_HINT: &str =
-    "next | prev | zoom <factor> | page <number> | copy | fit | rot | ocr on|off|list|use <scheme> | quit";
+    "next | prev | zoom <factor> | page <number> | copy | meta [copy|gps] | fit | rot | ocr on|off|list|use <scheme> | quit";
 const STATUS_MESSAGE_DURATION: Duration = Duration::from_secs(3);
 
 /// The command bar opens on the typed `/` character, not on a physical key.
@@ -300,6 +302,13 @@ struct PejiApp {
     ocr_worker: OcrWorker,
     pending_ocr_request: Option<u64>,
     pending_ocr_commands: Vec<OcrCommand>,
+    metadata_loader: MetadataLoader,
+    pending_metadata_id: Option<u64>,
+    metadata: Option<FileMetadata>,
+    metadata_error: Option<String>,
+    metadata_panel_open: bool,
+    metadata_gps_revealed: bool,
+    pending_meta_commands: Vec<MetaCommand>,
     status: Option<StatusMessage>,
 }
 
@@ -309,11 +318,14 @@ impl PejiApp {
 
         let mut playlist = Playlist::default();
         let mut loader = ImageLoader::new();
+        let mut metadata_loader = MetadataLoader::new();
         let mut pending_document_id = None;
+        let mut pending_metadata_id = None;
 
         if let Some(path) = path {
             let entries = scan_directory(&path);
             playlist = Playlist::new(entries, Some(&path));
+            pending_metadata_id = Some(metadata_loader.request(path.clone(), &cc.egui_ctx));
             pending_document_id = Some(loader.request_document(path, &cc.egui_ctx));
         }
 
@@ -340,6 +352,13 @@ impl PejiApp {
             ocr_worker: OcrWorker::new(),
             pending_ocr_request: None,
             pending_ocr_commands: Vec::new(),
+            metadata_loader,
+            pending_metadata_id,
+            metadata: None,
+            metadata_error: None,
+            metadata_panel_open: false,
+            metadata_gps_revealed: false,
+            pending_meta_commands: Vec::new(),
             status: None,
         }
     }
@@ -369,6 +388,28 @@ impl PejiApp {
             } else if self.pending_rerender_id == Some(result.id) {
                 self.pending_rerender_id = None;
                 self.accept_rerender_result(result, ctx);
+            }
+        }
+    }
+
+    fn poll_metadata_loader(&mut self) {
+        for result in self.metadata_loader.drain() {
+            if self.pending_metadata_id != Some(result.id) {
+                continue;
+            }
+            self.pending_metadata_id = None;
+            if self.playlist.current_path() != Some(result.path.as_path()) {
+                continue;
+            }
+            match result.outcome {
+                Ok(metadata) => {
+                    self.metadata = Some(metadata);
+                    self.metadata_error = None;
+                }
+                Err(error) => {
+                    self.metadata = None;
+                    self.metadata_error = Some(error);
+                }
             }
         }
     }
@@ -595,8 +636,16 @@ impl PejiApp {
         self.selection_drag_anchor = None;
         self.ocr_drag_rect = None;
         self.pending_ocr_request = None;
+        self.metadata = None;
+        self.metadata_error = None;
+        self.pending_metadata_id = None;
+        // Privacy default: switching files re-masks exact GPS coordinates even
+        // if the previous file had them revealed. The panel open state itself
+        // intentionally persists across files.
+        self.metadata_gps_revealed = false;
         self.status = None;
         if let Some(path) = self.playlist.current_path().map(Path::to_path_buf) {
+            self.pending_metadata_id = Some(self.metadata_loader.request(path.clone(), ctx));
             self.pending_document_id = Some(self.loader.request_document(path, ctx));
         }
     }
@@ -832,6 +881,35 @@ impl PejiApp {
         }
     }
 
+    fn apply_meta_command(&mut self, command: MetaCommand, ctx: &egui::Context) {
+        match command {
+            MetaCommand::Toggle => {
+                self.metadata_panel_open = !self.metadata_panel_open;
+            }
+            MetaCommand::ToggleGps => {
+                self.metadata_gps_revealed = !self.metadata_gps_revealed;
+                let message = if self.metadata_gps_revealed {
+                    "GPS coordinates shown (run /meta gps again to hide)"
+                } else {
+                    "GPS coordinates hidden"
+                };
+                self.set_status(message, ctx);
+            }
+            MetaCommand::Copy => {
+                if let Some(metadata) = &self.metadata {
+                    let text = metadata.to_copy_text(self.metadata_gps_revealed);
+                    let count = text.chars().count();
+                    ctx.copy_text(text);
+                    self.set_status(format!("Copied metadata ({count} characters)"), ctx);
+                } else if let Some(error) = &self.metadata_error {
+                    self.set_status(format!("Metadata unavailable: {error}"), ctx);
+                } else {
+                    self.set_status("Metadata is still loading", ctx);
+                }
+            }
+        }
+    }
+
     fn handle_command_bar_input(&mut self, ui: &mut egui::Ui) {
         if self.command_bar.open {
             if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -848,6 +926,10 @@ impl PejiApp {
                     Ok(CommandBarCommand::Ocr(command)) => {
                         self.command_bar.close();
                         self.pending_ocr_commands.push(command);
+                    }
+                    Ok(CommandBarCommand::Meta(command)) => {
+                        self.command_bar.close();
+                        self.pending_meta_commands.push(command);
                     }
                     Err(error) => {
                         self.command_bar.error = Some(error.to_string());
@@ -907,10 +989,14 @@ impl PejiApp {
         {
             commands.push(Command::CopySelection);
         }
-        ui.input(|input| {
-            if input.key_pressed(egui::Key::Escape) {
+        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+            if self.metadata_panel_open {
+                self.metadata_panel_open = false;
+            } else {
                 commands.push(Command::ClearSelection);
             }
+        }
+        ui.input(|input| {
             if input.key_pressed(egui::Key::Num0) {
                 commands.push(Command::FitToWindow);
             }
@@ -1110,6 +1196,10 @@ impl PejiApp {
             for command in ocr_commands {
                 self.apply_ocr_command(command, ui.ctx());
             }
+            let meta_commands = std::mem::take(&mut self.pending_meta_commands);
+            for command in meta_commands {
+                self.apply_meta_command(command, ui.ctx());
+            }
             if let Some(rect) = pending_ocr_selection {
                 self.start_ocr_request(rect, ui.ctx());
             }
@@ -1177,6 +1267,93 @@ impl PejiApp {
                 });
             }
         });
+    }
+
+    fn draw_metadata_panel(&mut self, ui: &egui::Ui) {
+        if !self.metadata_panel_open {
+            return;
+        }
+        // Floating semi-transparent overlay anchored on the right; it does
+        // not participate in the central panel layout, so the image viewport
+        // is never resized or squeezed. Esc (handled in shortcuts) closes it.
+        let base_fill = ui.visuals().window_fill;
+        let overlay_fill = egui::Color32::from_rgba_unmultiplied(
+            base_fill.r(),
+            base_fill.g(),
+            base_fill.b(),
+            232,
+        );
+        let max_height = (ui.ctx().content_rect().height() - 116.0).max(160.0);
+        let mut close_requested = false;
+        egui::Area::new(egui::Id::unique("peji_metadata_panel"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 92.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(overlay_fill)
+                    .show(ui, |ui| {
+                        ui.set_width(360.0);
+                        ui.horizontal(|ui| {
+                            ui.strong("Metadata");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("×").clicked() {
+                                        close_requested = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_salt("peji_metadata_scroll")
+                            .max_height(max_height)
+                            // Keep a stable viewport height: switching files
+                            // briefly shows "Reading metadata..." and the
+                            // panel must grow back once the new data arrives.
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_max_width(340.0);
+                                if let Some(error) = &self.metadata_error {
+                                    ui.colored_label(
+                                        ui.visuals().error_fg_color,
+                                        format!("Metadata unavailable: {error}"),
+                                    );
+                                    return;
+                                }
+                                let Some(metadata) = &self.metadata else {
+                                    ui.label("Reading metadata...");
+                                    return;
+                                };
+                                let sections = metadata.sections(self.metadata_gps_revealed);
+                                for (section_index, section) in sections.iter().enumerate() {
+                                    if section_index > 0 {
+                                        ui.add_space(8.0);
+                                    }
+                                    ui.label(egui::RichText::new(&section.title).strong());
+                                    for field in &section.fields {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            ui.label(
+                                                egui::RichText::new(format!("{}:", field.label))
+                                                    .strong(),
+                                            );
+                                            let value = if section.title == "Warnings" {
+                                                egui::RichText::new(&field.value)
+                                                    .color(ui.visuals().warn_fg_color)
+                                            } else {
+                                                egui::RichText::new(&field.value)
+                                            };
+                                            ui.add(egui::Label::new(value).wrap());
+                                        });
+                                    }
+                                }
+                            });
+                    });
+            });
+        if close_requested {
+            self.metadata_panel_open = false;
+        }
     }
 
     fn draw_location_overlay(&self, ui: &egui::Ui) {
@@ -1264,6 +1441,7 @@ impl eframe::App for PejiApp {
         }
         self.poll_loader(&ctx);
         self.poll_ocr_worker(&ctx);
+        self.poll_metadata_loader();
 
         self.handle_command_bar_input(ui);
         if self.command_bar.open {
@@ -1274,6 +1452,7 @@ impl eframe::App for PejiApp {
         }
 
         self.draw_central_panel(ui);
+        self.draw_metadata_panel(ui);
         self.draw_location_overlay(ui);
     }
 }

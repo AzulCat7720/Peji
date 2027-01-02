@@ -45,13 +45,26 @@ pub enum OcrCommand {
     Use { plan: String },
 }
 
-/// Parsed `/` command-bar entry: either a core [`Command`] or an OCR
-/// management [`OcrCommand`]. OCR management commands are handled separately
-/// by `peji_core::ocr::OcrService` and do not extend `core_types::Command`.
+/// Read-only metadata panel commands parsed from `/meta ...` input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaCommand {
+    /// `/meta`: toggle the floating metadata panel.
+    Toggle,
+    /// `/meta copy`: copy the full metadata text to the clipboard.
+    Copy,
+    /// `/meta gps`: toggle display of exact GPS coordinates (masked by default).
+    ToggleGps,
+}
+
+/// Parsed `/` command-bar entry: either a core [`Command`], an OCR
+/// management [`OcrCommand`], or a metadata panel [`MetaCommand`]. OCR and
+/// metadata panel commands are handled separately by the UI shell and do not
+/// extend `core_types::Command`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommandBarCommand {
     Core(Command),
     Ocr(OcrCommand),
+    Meta(MetaCommand),
 }
 
 /// Parse one command-bar line into the appropriate command bus entry.
@@ -59,8 +72,34 @@ pub fn parse_command_bar(input: &str) -> Result<CommandBarCommand, CommandParseE
     let (name, _) = split_command_line(input)?;
     if name.eq_ignore_ascii_case("ocr") {
         parse_ocr_command(input).map(CommandBarCommand::Ocr)
+    } else if name.eq_ignore_ascii_case("meta") {
+        parse_meta_command(input).map(CommandBarCommand::Meta)
     } else {
         parse_command(input).map(CommandBarCommand::Core)
+    }
+}
+
+/// Parse a `/meta`, `/meta copy`, or `/meta gps` command.
+pub fn parse_meta_command(input: &str) -> Result<MetaCommand, CommandParseError> {
+    let (name, args) = split_command_line(input)?;
+    let normalized = name.to_ascii_lowercase();
+    if normalized != "meta" {
+        return Err(CommandParseError::UnknownCommand(normalized));
+    }
+    match args.as_slice() {
+        [] => Ok(MetaCommand::Toggle),
+        [subcommand] => match subcommand.to_ascii_lowercase().as_str() {
+            "copy" => Ok(MetaCommand::Copy),
+            "gps" => Ok(MetaCommand::ToggleGps),
+            other => Err(CommandParseError::UnknownCommand(format!("meta {other}"))),
+        },
+        [subcommand, ..] if subcommand.eq_ignore_ascii_case("copy") => {
+            Err(CommandParseError::UnexpectedArguments("meta copy".to_string()))
+        }
+        [subcommand, ..] if subcommand.eq_ignore_ascii_case("gps") => {
+            Err(CommandParseError::UnexpectedArguments("meta gps".to_string()))
+        }
+        _ => Err(CommandParseError::UnexpectedArguments("meta".to_string())),
     }
 }
 
@@ -410,6 +449,53 @@ mod tests {
                 "input {input:?} should reject arguments"
             );
         }
+    }
+
+    #[test]
+    fn parses_meta_panel_commands() {
+        assert_eq!(parse_meta_command("/meta"), Ok(MetaCommand::Toggle));
+        assert_eq!(parse_meta_command("META"), Ok(MetaCommand::Toggle));
+        assert_eq!(parse_meta_command("/meta copy"), Ok(MetaCommand::Copy));
+        assert_eq!(parse_meta_command("/meta gps"), Ok(MetaCommand::ToggleGps));
+        assert_eq!(
+            parse_command_bar("/meta"),
+            Ok(CommandBarCommand::Meta(MetaCommand::Toggle))
+        );
+        assert_eq!(
+            parse_command_bar("/meta copy"),
+            Ok(CommandBarCommand::Meta(MetaCommand::Copy))
+        );
+        assert_eq!(
+            parse_command_bar("/meta gps"),
+            Ok(CommandBarCommand::Meta(MetaCommand::ToggleGps))
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_meta_command_forms() {
+        assert_eq!(
+            parse_meta_command("/meta frobnicate"),
+            Err(CommandParseError::UnknownCommand(
+                "meta frobnicate".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta copy all"),
+            Err(CommandParseError::UnexpectedArguments(
+                "meta copy".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/meta gps on"),
+            Err(CommandParseError::UnexpectedArguments(
+                "meta gps".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_meta_command("/next"),
+            Err(CommandParseError::UnknownCommand("next".to_string()))
+        );
+        assert_eq!(parse_meta_command("/"), Err(CommandParseError::Empty));
     }
 
     #[test]
