@@ -1,7 +1,7 @@
 //! Pure command-bar parser: input string -> shared [`Command`] bus entry.
 //!
-//! The parser accepts input with or without a leading `:` so the UI can either
-//! pre-fill the prompt or let the user type the colon themselves.
+//! The parser accepts input with or without a leading `/` trigger so the UI can
+//! either pass the prompt contents or include the trigger character.
 
 use core_types::Command;
 use std::fmt;
@@ -25,7 +25,7 @@ impl fmt::Display for CommandParseError {
             Self::InvalidZoomFactor(value) => {
                 write!(f, "invalid zoom factor: {value} (expected a positive number)")
             }
-            Self::UnexpectedArguments(name) => write!(f, "unexpected arguments for :{name}"),
+            Self::UnexpectedArguments(name) => write!(f, "unexpected arguments for /{name}"),
         }
     }
 }
@@ -34,17 +34,11 @@ impl std::error::Error for CommandParseError {}
 
 /// Parse one command-bar line into a [`Command`].
 ///
-/// Leading/trailing whitespace and an optional leading `:` are ignored.
+/// Leading/trailing whitespace and an optional leading `/` trigger are ignored.
+/// Only the first `/` is a trigger; slashes inside arguments (such as paths) are
+/// preserved verbatim.
 pub fn parse_command(input: &str) -> Result<Command, CommandParseError> {
-    let trimmed = input.trim();
-    let body = trimmed.strip_prefix(':').unwrap_or(trimmed).trim();
-    if body.is_empty() {
-        return Err(CommandParseError::Empty);
-    }
-
-    let mut parts = body.split_whitespace();
-    let name = parts.next().ok_or(CommandParseError::Empty)?;
-    let args: Vec<&str> = parts.collect();
+    let (name, args) = split_command_line(input)?;
     let normalized = name.to_ascii_lowercase();
 
     match normalized.as_str() {
@@ -73,6 +67,22 @@ pub fn parse_command(input: &str) -> Result<Command, CommandParseError> {
     }
 }
 
+/// Split a command line into its command name and raw whitespace-separated arguments.
+///
+/// A single leading `/` trigger is stripped before tokenization; arguments are
+/// kept intact so values like `/home/user/a.png` survive unchanged.
+fn split_command_line(input: &str) -> Result<(&str, Vec<&str>), CommandParseError> {
+    let trimmed = input.trim();
+    let body = trimmed.strip_prefix('/').unwrap_or(trimmed).trim();
+    if body.is_empty() {
+        return Err(CommandParseError::Empty);
+    }
+
+    let mut parts = body.split_whitespace();
+    let name = parts.next().ok_or(CommandParseError::Empty)?;
+    Ok((name, parts.collect()))
+}
+
 fn expect_no_arguments(name: &str, args: &[&str]) -> Result<(), CommandParseError> {
     if args.is_empty() {
         Ok(())
@@ -83,7 +93,7 @@ fn expect_no_arguments(name: &str, args: &[&str]) -> Result<(), CommandParseErro
 
 fn parse_zoom(args: &[&str]) -> Result<Command, CommandParseError> {
     if args.is_empty() {
-        return Err(CommandParseError::MissingArgument(":zoom <factor>"));
+        return Err(CommandParseError::MissingArgument("/zoom <factor>"));
     }
     if args.len() > 1 {
         return Err(CommandParseError::UnexpectedArguments("zoom".to_string()));
@@ -105,29 +115,29 @@ mod tests {
 
     #[test]
     fn parses_navigation_and_lifecycle_commands() {
-        assert_eq!(parse_command(":next"), Ok(Command::Next));
-        assert_eq!(parse_command(":prev"), Ok(Command::Previous));
-        assert_eq!(parse_command(":fit"), Ok(Command::FitToWindow));
+        assert_eq!(parse_command("/next"), Ok(Command::Next));
+        assert_eq!(parse_command("/prev"), Ok(Command::Previous));
+        assert_eq!(parse_command("/fit"), Ok(Command::FitToWindow));
         assert_eq!(
-            parse_command(":rot"),
+            parse_command("/rot"),
             Ok(Command::Rotate { degrees: 90.0 })
         );
-        assert_eq!(parse_command(":quit"), Ok(Command::Quit));
+        assert_eq!(parse_command("/quit"), Ok(Command::Quit));
     }
 
     #[test]
-    fn accepts_commands_without_colon_and_surrounding_whitespace() {
+    fn accepts_commands_without_trigger_slash_and_surrounding_whitespace() {
         assert_eq!(parse_command("next"), Ok(Command::Next));
-        assert_eq!(parse_command("  :next  "), Ok(Command::Next));
+        assert_eq!(parse_command("  /next  "), Ok(Command::Next));
         assert_eq!(parse_command("  fit\t"), Ok(Command::FitToWindow));
         assert_eq!(parse_command("NEXT"), Ok(Command::Next));
     }
 
     #[test]
     fn parses_zoom_with_factor_argument() {
-        assert_eq!(parse_command(":zoom 2"), Ok(Command::ZoomTo { scale: 2.0 }));
+        assert_eq!(parse_command("/zoom 2"), Ok(Command::ZoomTo { scale: 2.0 }));
         assert_eq!(
-            parse_command(":zoom 2.4"),
+            parse_command("/zoom 2.4"),
             Ok(Command::ZoomTo { scale: 2.4 })
         );
         assert_eq!(
@@ -140,28 +150,72 @@ mod tests {
     fn empty_input_is_rejected() {
         assert_eq!(parse_command(""), Err(CommandParseError::Empty));
         assert_eq!(parse_command("   "), Err(CommandParseError::Empty));
-        assert_eq!(parse_command(":"), Err(CommandParseError::Empty));
-        assert_eq!(parse_command("  :  "), Err(CommandParseError::Empty));
+        assert_eq!(parse_command("/"), Err(CommandParseError::Empty));
+        assert_eq!(parse_command("  /  "), Err(CommandParseError::Empty));
+    }
+
+    #[test]
+    fn colon_trigger_is_rejected_without_legacy_compatibility() {
+        assert_eq!(
+            parse_command(":next"),
+            Err(CommandParseError::UnknownCommand(":next".to_string()))
+        );
+        assert_eq!(
+            parse_command(":zoom 2"),
+            Err(CommandParseError::UnknownCommand(":zoom".to_string()))
+        );
+        assert_eq!(
+            parse_command(":"),
+            Err(CommandParseError::UnknownCommand(":".to_string()))
+        );
     }
 
     #[test]
     fn unknown_command_is_rejected() {
         assert_eq!(
-            parse_command(":foobar"),
+            parse_command("/foobar"),
             Err(CommandParseError::UnknownCommand("foobar".to_string()))
         );
-        let message = parse_command(":foobar").unwrap_err().to_string();
+        assert_eq!(
+            parse_command("foobar"),
+            Err(CommandParseError::UnknownCommand("foobar".to_string()))
+        );
+        let message = parse_command("/foobar").unwrap_err().to_string();
         assert!(message.contains("unknown command"), "unexpected: {message}");
+    }
+
+    #[test]
+    fn distinguishes_trigger_slash_from_path_slashes() {
+        let (name, args) = split_command_line("/open /home/user/a.png")
+            .expect("command line with path argument should tokenize");
+        assert_eq!(name, "open");
+        assert_eq!(args, vec!["/home/user/a.png"]);
+
+        assert_eq!(
+            parse_command("/open /home/user/a.png"),
+            Err(CommandParseError::UnknownCommand("open".to_string()))
+        );
+        assert_eq!(
+            parse_command("/zoom /home/user/a.png"),
+            Err(CommandParseError::InvalidZoomFactor(
+                "/home/user/a.png".to_string()
+            ))
+        );
+
+        let (name, args) =
+            split_command_line("//weird /path").expect("only the first slash is a trigger");
+        assert_eq!(name, "/weird");
+        assert_eq!(args, vec!["/path"]);
     }
 
     #[test]
     fn zoom_requires_one_valid_positive_finite_factor() {
         assert_eq!(
-            parse_command(":zoom"),
-            Err(CommandParseError::MissingArgument(":zoom <factor>"))
+            parse_command("/zoom"),
+            Err(CommandParseError::MissingArgument("/zoom <factor>"))
         );
         for invalid in ["abc", "0", "-1", "NaN", "inf", "2.4x"] {
-            let input = format!(":zoom {invalid}");
+            let input = format!("/zoom {invalid}");
             assert!(
                 matches!(
                     parse_command(&input),
@@ -171,14 +225,14 @@ mod tests {
             );
         }
         assert_eq!(
-            parse_command(":zoom 2 3"),
+            parse_command("/zoom 2 3"),
             Err(CommandParseError::UnexpectedArguments("zoom".to_string()))
         );
     }
 
     #[test]
     fn commands_without_parameters_reject_extra_arguments() {
-        for input in [":next now", ":prev 1", ":fit 2", ":rot 90", ":quit now"] {
+        for input in ["/next now", "/prev 1", "/fit 2", "/rot 90", "/quit now"] {
             assert!(
                 matches!(
                     parse_command(input),

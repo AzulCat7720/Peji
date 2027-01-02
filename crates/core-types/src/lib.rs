@@ -220,7 +220,7 @@ pub struct TextSpan {
     pub confidence: f32,
 }
 
-/// Unified command bus slots for keyboard, pointer, `:` command bar, and future
+/// Unified command bus slots for keyboard, pointer, `/` command bar, and future
 /// remote control. Mouse, shortcuts, and command parsing all translate into
 /// this enum.
 #[derive(Debug, Clone, Copy, PartialEq)]

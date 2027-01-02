@@ -19,6 +19,14 @@ use svg_source::{
 
 const COMMAND_HINT: &str = "next | prev | zoom <factor> | fit | rot | quit";
 
+/// The command bar opens on the typed `/` character, not on a physical key.
+///
+/// Matching the text event keeps Shift-layout `/` combinations and the keypad
+/// `/` working consistently across platforms and keyboard layouts.
+fn is_command_bar_trigger_event(event: &egui::Event) -> bool {
+    matches!(event, egui::Event::Text(text) if text == "/")
+}
+
 /// Wait until zoom input settles before re-rasterizing an SVG. The timer is
 /// driven by `request_repaint_after`, so the app stays idle when not zooming.
 const SVG_RERENDER_DEBOUNCE: Duration = Duration::from_millis(180);
@@ -419,20 +427,16 @@ impl PejiApp {
                 }
             }
         } else {
-            let colon_pressed = ui.input(|input| {
-                input.key_pressed(egui::Key::Colon)
-                    || input
-                        .events
-                        .iter()
-                        .any(|event| matches!(event, egui::Event::Text(text) if text == ":"))
+            let slash_pressed = ui.input(|input| {
+                input.events.iter().any(is_command_bar_trigger_event)
             });
-            if colon_pressed {
+            if slash_pressed {
                 // Consume the character so it is not inserted into the freshly
                 // focused command field.
                 ui.input_mut(|input| {
-                    input.events.retain(
-                        |event| !matches!(event, egui::Event::Text(text) if text == ":"),
-                    );
+                    input
+                        .events
+                        .retain(|event| !is_command_bar_trigger_event(event));
                 });
                 self.command_bar.activate();
             }
@@ -442,7 +446,7 @@ impl PejiApp {
     fn draw_command_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::bottom("peji_command_bar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(":");
+                ui.label("/");
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut self.command_bar.input)
                         .desired_width(f32::INFINITY)
@@ -717,4 +721,29 @@ fn draw_image(
     }
     mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
     ui.painter().add(egui::Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod command_bar_tests {
+    use super::*;
+
+    #[test]
+    fn slash_text_event_triggers_command_bar_and_colon_does_not() {
+        assert!(is_command_bar_trigger_event(&egui::Event::Text(
+            "/".to_owned()
+        )));
+        assert!(!is_command_bar_trigger_event(&egui::Event::Text(
+            ":".to_owned()
+        )));
+        assert!(!is_command_bar_trigger_event(&egui::Event::Text(
+            "//".to_owned()
+        )));
+        assert!(!is_command_bar_trigger_event(&egui::Event::Key {
+            key: egui::Key::Slash,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }));
+    }
 }
