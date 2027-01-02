@@ -97,15 +97,30 @@ pub enum MetaCommand {
     SidecarRemoveCancel,
 }
 
+/// Configuration and hot-reload commands parsed from `/config ...` and
+/// `/reload`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigCommand {
+    /// `/config path`: show the platform config file path.
+    Path,
+    /// `/config show`: show the effective config with default/user source tags.
+    Show,
+    /// `/config init`: create a commented default config file (no overwrite).
+    Init,
+    /// `/reload`: re-read the config file and apply it immediately.
+    Reload,
+}
+
 /// Parsed `/` command-bar entry: either a core [`Command`], an OCR
-/// management [`OcrCommand`], or a metadata panel [`MetaCommand`]. OCR and
-/// metadata panel commands are handled separately by the UI shell and do not
-/// extend `core_types::Command`.
+/// management [`OcrCommand`], a metadata panel [`MetaCommand`], or a config
+/// management [`ConfigCommand`]. OCR, metadata and config commands are handled
+/// separately by the UI shell and do not extend `core_types::Command`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CommandBarCommand {
     Core(Command),
     Ocr(OcrCommand),
     Meta(MetaCommand),
+    Config(ConfigCommand),
 }
 
 /// Parse one command-bar line into the appropriate command bus entry.
@@ -115,8 +130,46 @@ pub fn parse_command_bar(input: &str) -> Result<CommandBarCommand, CommandParseE
         parse_ocr_command(input).map(CommandBarCommand::Ocr)
     } else if name.eq_ignore_ascii_case("meta") {
         parse_meta_command(input).map(CommandBarCommand::Meta)
+    } else if name.eq_ignore_ascii_case("config") || name.eq_ignore_ascii_case("reload") {
+        parse_config_command(input).map(CommandBarCommand::Config)
     } else {
         parse_command(input).map(CommandBarCommand::Core)
+    }
+}
+
+/// Parse `/config path|show|init` or `/reload`.
+pub fn parse_config_command(input: &str) -> Result<ConfigCommand, CommandParseError> {
+    let (name, args) = split_command_line(input)?;
+    let normalized = name.to_ascii_lowercase();
+    if normalized == "reload" {
+        expect_no_arguments("reload", &args)?;
+        return Ok(ConfigCommand::Reload);
+    }
+    if normalized != "config" {
+        return Err(CommandParseError::UnknownCommand(normalized));
+    }
+    let Some(subcommand) = args.first() else {
+        return Err(CommandParseError::MissingArgument(
+            "/config path|show|init",
+        ));
+    };
+    let rest = &args[1..];
+    match subcommand.to_ascii_lowercase().as_str() {
+        "path" => {
+            expect_no_arguments("config path", rest)?;
+            Ok(ConfigCommand::Path)
+        }
+        "show" => {
+            expect_no_arguments("config show", rest)?;
+            Ok(ConfigCommand::Show)
+        }
+        "init" => {
+            expect_no_arguments("config init", rest)?;
+            Ok(ConfigCommand::Init)
+        }
+        other => Err(CommandParseError::UnknownCommand(format!(
+            "config {other}"
+        ))),
     }
 }
 

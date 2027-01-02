@@ -26,10 +26,11 @@ use pdf_source::{
     render_pdf_page,
 };
 use peji_core::{
-    CommandBarCommand, FileMetadata, MetaCommand, MetadataEditError, MetadataEditor,
-    MetadataPatch, MetadataSource, OcrCommand, OcrError, OcrService, OperationKind,
-    OperationOutcome, PageCursor, Playlist, TextSelection, UndoRecord, Viewport,
-    WritebackManager, WritebackSettings, crop_doc_region, parse_command_bar, view_to_doc,
+    Action, CommandBarCommand, ConfigCommand, FileMetadata, KeyBinding, KeyCode, LoadedConfig,
+    MetaCommand, MetadataEditError, MetadataEditor, MetadataPatch, MetadataSource, OcrCommand,
+    OcrError, OcrService, OperationKind, OperationOutcome, PageCursor, Playlist, TextSelection,
+    UndoRecord, Viewport, WritebackManager, crop_doc_region, load_config,
+    parse_command_bar_with_aliases, view_to_doc, write_default_config,
 };
 use render_plan::plan_render;
 use svg_source::{
@@ -38,15 +39,132 @@ use svg_source::{
 use writeback_worker::WritebackWorker;
 
 const COMMAND_HINT: &str =
-    "next | prev | zoom <factor> | page <number> | copy | meta [copy|gps|diff|apply [--dry-run]|discard|undo] | meta set <field> <value> | meta tag add|remove <tag> | meta unset <field> | meta writeback [--dry-run|confirm|cancel] | meta restore [confirm|cancel] | meta sidecar remove [confirm|cancel] | fit | rot | ocr on|off|list|use <scheme> | quit";
+    "next | prev | zoom <factor> | page <number> | copy | meta [copy|gps|diff|apply [--dry-run]|discard|undo] | meta set <field> <value> | meta tag add|remove <tag> | meta unset <field> | meta writeback [--dry-run|confirm|cancel] | meta restore [confirm|cancel] | meta sidecar remove [confirm|cancel] | fit | rot | ocr on|off|list|use <scheme> | config path|show|init | reload | quit";
 const STATUS_MESSAGE_DURATION: Duration = Duration::from_secs(3);
 
 /// The command bar opens on the typed `/` character, not on a physical key.
 ///
 /// Matching the text event keeps Shift-layout `/` combinations and the keypad
 /// `/` working consistently across platforms and keyboard layouts.
+#[cfg(test)]
 fn is_command_bar_trigger_event(event: &egui::Event) -> bool {
     matches!(event, egui::Event::Text(text) if text == "/")
+}
+
+/// Translate one core key code into the egui key used by input events.
+fn egui_key_for(key: KeyCode) -> Option<egui::Key> {
+    Some(match key {
+        KeyCode::Char(c) => match c.to_ascii_uppercase() {
+            'A' => egui::Key::A,
+            'B' => egui::Key::B,
+            'C' => egui::Key::C,
+            'D' => egui::Key::D,
+            'E' => egui::Key::E,
+            'F' => egui::Key::F,
+            'G' => egui::Key::G,
+            'H' => egui::Key::H,
+            'I' => egui::Key::I,
+            'J' => egui::Key::J,
+            'K' => egui::Key::K,
+            'L' => egui::Key::L,
+            'M' => egui::Key::M,
+            'N' => egui::Key::N,
+            'O' => egui::Key::O,
+            'P' => egui::Key::P,
+            'Q' => egui::Key::Q,
+            'R' => egui::Key::R,
+            'S' => egui::Key::S,
+            'T' => egui::Key::T,
+            'U' => egui::Key::U,
+            'V' => egui::Key::V,
+            'W' => egui::Key::W,
+            'X' => egui::Key::X,
+            'Y' => egui::Key::Y,
+            'Z' => egui::Key::Z,
+            '0' => egui::Key::Num0,
+            '1' => egui::Key::Num1,
+            '2' => egui::Key::Num2,
+            '3' => egui::Key::Num3,
+            '4' => egui::Key::Num4,
+            '5' => egui::Key::Num5,
+            '6' => egui::Key::Num6,
+            '7' => egui::Key::Num7,
+            '8' => egui::Key::Num8,
+            '9' => egui::Key::Num9,
+            '+' => egui::Key::Plus,
+            '-' => egui::Key::Minus,
+            '/' => egui::Key::Slash,
+            '.' => egui::Key::Period,
+            ',' => egui::Key::Comma,
+            ';' => egui::Key::Semicolon,
+            '\'' => egui::Key::Quote,
+            '=' => egui::Key::Equals,
+            ':' => egui::Key::Colon,
+            '\\' => egui::Key::Backslash,
+            '|' => egui::Key::Pipe,
+            '?' => egui::Key::Questionmark,
+            '!' => egui::Key::Exclamationmark,
+            '[' => egui::Key::OpenBracket,
+            ']' => egui::Key::CloseBracket,
+            '{' => egui::Key::OpenCurlyBracket,
+            '}' => egui::Key::CloseCurlyBracket,
+            '`' => egui::Key::Backtick,
+            _ => return None,
+        },
+        KeyCode::Enter => egui::Key::Enter,
+        KeyCode::Escape => egui::Key::Escape,
+        KeyCode::Tab => egui::Key::Tab,
+        KeyCode::Backspace => egui::Key::Backspace,
+        KeyCode::Delete => egui::Key::Delete,
+        KeyCode::Insert => egui::Key::Insert,
+        KeyCode::Home => egui::Key::Home,
+        KeyCode::End => egui::Key::End,
+        KeyCode::PageUp => egui::Key::PageUp,
+        KeyCode::PageDown => egui::Key::PageDown,
+        KeyCode::Up => egui::Key::ArrowUp,
+        KeyCode::Down => egui::Key::ArrowDown,
+        KeyCode::Left => egui::Key::ArrowLeft,
+        KeyCode::Right => egui::Key::ArrowRight,
+        KeyCode::Space => egui::Key::Space,
+        KeyCode::F1 => egui::Key::F1,
+        KeyCode::F2 => egui::Key::F2,
+        KeyCode::F3 => egui::Key::F3,
+        KeyCode::F4 => egui::Key::F4,
+        KeyCode::F5 => egui::Key::F5,
+        KeyCode::F6 => egui::Key::F6,
+        KeyCode::F7 => egui::Key::F7,
+        KeyCode::F8 => egui::Key::F8,
+        KeyCode::F9 => egui::Key::F9,
+        KeyCode::F10 => egui::Key::F10,
+        KeyCode::F11 => egui::Key::F11,
+        KeyCode::F12 => egui::Key::F12,
+    })
+}
+
+/// Map config `Ctrl` to egui's cross-platform COMMAND shortcut modifier,
+/// matching the pre-config `Ctrl+C` handling.
+fn egui_modifiers_for(binding: &KeyBinding) -> egui::Modifiers {
+    egui::Modifiers {
+        alt: binding.alt,
+        ctrl: false,
+        shift: binding.shift,
+        mac_cmd: false,
+        command: binding.ctrl,
+    }
+}
+
+fn binding_matches_text(binding: &KeyBinding, text: &str) -> bool {
+    if binding.ctrl || binding.alt {
+        return false;
+    }
+    let KeyCode::Char(c) = binding.key else {
+        return false;
+    };
+    if c.is_ascii_alphabetic() {
+        text.eq_ignore_ascii_case(&c.to_string())
+    } else {
+        text == c.to_string()
+    }
 }
 
 /// Wait until zoom input settles before re-rasterizing an SVG or PDF page. The
@@ -314,6 +432,10 @@ struct PejiApp {
     metadata_panel_open: bool,
     metadata_gps_revealed: bool,
     pending_meta_commands: Vec<MetaCommand>,
+    pending_config_commands: Vec<ConfigCommand>,
+    config_path: Option<PathBuf>,
+    config: LoadedConfig,
+    config_warning: Option<String>,
     metadata_editor: Option<MetadataEditor>,
     metadata_undo_history: HashMap<PathBuf, Vec<UndoRecord>>,
     writeback_manager: WritebackManager,
@@ -340,15 +462,28 @@ impl PejiApp {
         }
 
         let ocr = platform::ocr_paths().map(OcrService::with_builtin_registry);
-        let writeback_backup_enabled = platform::ocr_paths()
-            .and_then(|paths| match WritebackSettings::load_from(&paths.config_file) {
-                Ok(settings) => Some(settings.backup),
-                Err(error) => {
-                    eprintln!("[peji] metadata settings: {error}");
-                    None
-                }
-            })
-            .unwrap_or(true);
+        let config_path = platform::config_file();
+        let (config, config_error) = match &config_path {
+            Some(path) => match load_config(path) {
+                Ok(config) => (config, None),
+                Err(error) => (LoadedConfig::default(), Some(error)),
+            },
+            None => (LoadedConfig::default(), None),
+        };
+        let writeback_backup_enabled = config.metadata.backup;
+        let mut config_warning = None;
+        if let Some(error) = config_error {
+            let message = format!("Config error: {error} (using defaults)");
+            eprintln!("[peji] {message}");
+            config_warning = Some(message);
+        }
+        if let Some(summary) = config.conflict_summary() {
+            eprintln!("[peji] {summary}");
+            config_warning = Some(match config_warning {
+                Some(previous) => format!("{previous}; {summary}"),
+                None => summary,
+            });
+        }
 
         Self {
             playlist,
@@ -378,6 +513,10 @@ impl PejiApp {
             metadata_panel_open: false,
             metadata_gps_revealed: false,
             pending_meta_commands: Vec::new(),
+            pending_config_commands: Vec::new(),
+            config_path,
+            config,
+            config_warning,
             metadata_editor: None,
             metadata_undo_history: HashMap::new(),
             writeback_manager: WritebackManager::new(writeback_backup_enabled),
@@ -1520,7 +1659,7 @@ impl PejiApp {
             }
             if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 let input = self.command_bar.input.clone();
-                match parse_command_bar(&input) {
+                match parse_command_bar_with_aliases(&input, &self.config.aliases) {
                     Ok(CommandBarCommand::Core(command)) => {
                         self.command_bar.close();
                         self.pending_commands.push(command);
@@ -1533,6 +1672,10 @@ impl PejiApp {
                         self.command_bar.close();
                         self.pending_meta_commands.push(command);
                     }
+                    Ok(CommandBarCommand::Config(command)) => {
+                        self.command_bar.close();
+                        self.pending_config_commands.push(command);
+                    }
                     Err(error) => {
                         self.command_bar.error = Some(error.to_string());
                         self.command_bar.focus_requested = true;
@@ -1540,18 +1683,111 @@ impl PejiApp {
                 }
             }
         } else {
-            let slash_pressed = ui.input(|input| {
-                input.events.iter().any(is_command_bar_trigger_event)
-            });
-            if slash_pressed {
-                // Consume the character so it is not inserted into the freshly
-                // focused command field.
-                ui.input_mut(|input| {
-                    input
-                        .events
-                        .retain(|event| !is_command_bar_trigger_event(event));
+            let bindings = self
+                .config
+                .keybindings
+                .bindings_for(Action::CommandBar)
+                .to_vec();
+            let mut triggered_by_text = false;
+            ui.input_mut(|input| {
+                let mut matched = false;
+                input.events.retain(|event| {
+                    let is_match = matches!(
+                        event,
+                        egui::Event::Text(text)
+                            if bindings.iter().any(|binding| binding_matches_text(binding, text))
+                    );
+                    if is_match {
+                        matched = true;
+                    }
+                    !is_match
                 });
+                triggered_by_text = matched;
+            });
+            let mut triggered_by_key = false;
+            if !triggered_by_text {
+                for binding in &bindings {
+                    if (binding.ctrl || binding.shift || binding.alt)
+                        && let Some(key) = egui_key_for(binding.key)
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui_modifiers_for(binding), key)
+                        })
+                    {
+                        triggered_by_key = true;
+                        break;
+                    }
+                }
+            }
+            if triggered_by_text || triggered_by_key {
                 self.command_bar.activate();
+            }
+        }
+    }
+
+    fn apply_config_command(&mut self, command: ConfigCommand, ctx: &egui::Context) {
+        match command {
+            ConfigCommand::Path => {
+                let message = match &self.config_path {
+                    Some(path) => format!("Config file: {}", path.display()),
+                    None => "Config directory is unavailable on this platform".to_string(),
+                };
+                self.set_status_with_duration(message, ctx, Duration::from_secs(8));
+            }
+            ConfigCommand::Show => {
+                let text = self.config.show_text(self.config_path.as_deref());
+                self.set_status_with_duration(text, ctx, Duration::from_secs(15));
+            }
+            ConfigCommand::Init => match &self.config_path {
+                Some(path) => match write_default_config(path) {
+                    Ok(()) => self.set_status_with_duration(
+                        format!(
+                            "Created default config: {} (edit it then run /reload)",
+                            path.display()
+                        ),
+                        ctx,
+                        Duration::from_secs(10),
+                    ),
+                    Err(error) => self.set_status_with_duration(
+                        format!("Config init failed: {error}"),
+                        ctx,
+                        Duration::from_secs(10),
+                    ),
+                },
+                None => self.set_status(
+                    "Config directory is unavailable on this platform",
+                    ctx,
+                ),
+            },
+            ConfigCommand::Reload => self.reload_config(ctx),
+        }
+    }
+
+    fn reload_config(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.config_path.clone() else {
+            self.set_status("Config directory is unavailable on this platform", ctx);
+            return;
+        };
+        match load_config(&path) {
+            Ok(config) => {
+                let summary = config.conflict_summary();
+                self.config = config;
+                self.config_warning = summary.clone();
+                if let Some(summary) = summary {
+                    eprintln!("[peji] {summary}");
+                    self.set_status_with_duration(
+                        format!("Config reloaded with conflicts: {summary}"),
+                        ctx,
+                        Duration::from_secs(15),
+                    );
+                } else {
+                    self.set_status("Config reloaded", ctx);
+                }
+            }
+            Err(error) => {
+                let message = format!("Config reload failed: {error} (keeping previous config)");
+                eprintln!("[peji] {message}");
+                self.config_warning = Some(message.clone());
+                self.set_status_with_duration(message, ctx, Duration::from_secs(15));
             }
         }
     }
@@ -1577,7 +1813,7 @@ impl PejiApp {
     }
 
     fn handle_shortcuts(&mut self, ui: &mut egui::Ui) {
-        let mut commands = Vec::new();
+        let mut triggered_actions = Vec::new();
         // egui-winit turns Ctrl/Cmd+C into `Event::Copy` before key events;
         // also check the key shortcut directly for integrators that don't.
         let copy_event = ui.input(|input| {
@@ -1586,39 +1822,65 @@ impl PejiApp {
                 .iter()
                 .any(|event| matches!(event, egui::Event::Copy))
         });
-        if copy_event
-            || ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
-        {
-            commands.push(Command::CopySelection);
-        }
-        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-            if self.metadata_panel_open {
-                self.metadata_panel_open = false;
-            } else {
-                commands.push(Command::ClearSelection);
+        let binding_table: Vec<(Action, Vec<KeyBinding>)> = Action::ALL
+            .into_iter()
+            .map(|action| {
+                (
+                    action,
+                    self.config.keybindings.bindings_for(action).to_vec(),
+                )
+            })
+            .collect();
+        for (action, bindings) in binding_table {
+            let mut triggered = false;
+            for binding in &bindings {
+                if action == Action::Copy
+                    && copy_event
+                    && binding.ctrl
+                    && !binding.shift
+                    && !binding.alt
+                    && binding.key == KeyCode::Char('C')
+                {
+                    triggered = true;
+                }
+                if let Some(key) = egui_key_for(binding.key)
+                    && ui.input_mut(|input| {
+                        input.consume_key(egui_modifiers_for(binding), key)
+                    })
+                {
+                    triggered = true;
+                }
+            }
+            if triggered {
+                triggered_actions.push(action);
             }
         }
-        ui.input(|input| {
-            if input.key_pressed(egui::Key::Num0) {
-                commands.push(Command::FitToWindow);
+        let center = ui.ctx().content_rect();
+        let anchor = ViewPoint::new(
+            f64::from(center.width() / 2.0),
+            f64::from(center.height() / 2.0),
+        );
+        for action in triggered_actions {
+            match action {
+                Action::CommandBar => {}
+                Action::ZoomIn => self.pending_commands.push(Command::Zoom {
+                    factor: 1.25,
+                    anchor,
+                }),
+                Action::ZoomOut => self.pending_commands.push(Command::Zoom {
+                    factor: 1.0 / 1.25,
+                    anchor,
+                }),
+                Action::ClearSelection if self.metadata_panel_open => {
+                    self.metadata_panel_open = false;
+                }
+                _ => {
+                    if let Some(command) = action.to_command() {
+                        self.pending_commands.push(command);
+                    }
+                }
             }
-            if input.key_pressed(egui::Key::Num1) {
-                commands.push(Command::ActualSize);
-            }
-            if input.key_pressed(egui::Key::R) {
-                commands.push(Command::Rotate { degrees: 90.0 });
-            }
-            if input.key_pressed(egui::Key::ArrowRight)
-                || input.key_pressed(egui::Key::Space)
-                || input.key_pressed(egui::Key::PageDown)
-            {
-                commands.push(Command::NextPage);
-            }
-            if input.key_pressed(egui::Key::ArrowLeft) || input.key_pressed(egui::Key::PageUp) {
-                commands.push(Command::PreviousPage);
-            }
-        });
-        self.pending_commands.extend(commands);
+        }
     }
 
     fn draw_central_panel(&mut self, ui: &mut egui::Ui) {
@@ -2050,6 +2312,7 @@ impl PejiApp {
             .pdf_page
             .map(|cursor| format!("Page {} / {}", cursor.current_page(), cursor.total()));
         let status = self.status.as_ref().map(|status| status.text.as_str());
+        let config_warning = self.config_warning.as_deref();
 
         egui::Area::new(egui::Id::unique("peji_location"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
@@ -2070,6 +2333,14 @@ impl PejiApp {
                             egui::RichText::new(status)
                                 .small()
                                 .color(ui.visuals().warn_fg_color),
+                        );
+                    }
+                    if let Some(warning) = config_warning {
+                        ui.set_max_width(420.0);
+                        ui.label(
+                            egui::RichText::new(warning)
+                                .small()
+                                .color(ui.visuals().error_fg_color),
                         );
                     }
                 });
@@ -2119,6 +2390,10 @@ impl eframe::App for PejiApp {
         self.poll_writeback_worker(&ctx);
 
         self.handle_command_bar_input(ui);
+        let config_commands = std::mem::take(&mut self.pending_config_commands);
+        for command in config_commands {
+            self.apply_config_command(command, &ctx);
+        }
         if self.command_bar.open {
             self.draw_command_bar(ui);
         }

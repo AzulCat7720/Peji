@@ -57,6 +57,11 @@ pub(crate) fn config_dir() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Shared Peji config file (`<config_dir>/config.toml`).
+pub(crate) fn config_file() -> Option<std::path::PathBuf> {
+    Some(config_dir()?.join("config.toml"))
+}
+
 /// Shared config file and OCR model root for the current platform.
 pub(crate) fn ocr_paths() -> Option<peji_core::OcrPaths> {
     let dir = config_dir()?;

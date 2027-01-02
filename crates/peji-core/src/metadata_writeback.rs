@@ -69,7 +69,8 @@ impl WritebackSettings {
         if text.trim().is_empty() {
             return Ok(Self::default());
         }
-        let parsed: WritebackConfigFile = toml::from_str(&text)
+        let normalized = crate::config::normalize_command_aliases(&text);
+        let parsed: WritebackConfigFile = toml::from_str(&normalized)
             .map_err(|error| format!("failed to parse '{}': {error}", path.display()))?;
         Ok(parsed.metadata)
     }
