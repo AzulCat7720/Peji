@@ -45,9 +45,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # PDFium is an optional runtime dynamic library and is intentionally not
-      # installed on CI. Unit tests cover pure page/command logic, temporary-dir
-      # ToolResolver probes, and PDF pre-validation, so all three platforms stay
-      # green without a PDFium binary.
+      # installed on CI. Unit tests cover pure page/command/text-selection logic,
+      # temporary-dir ToolResolver probes, DocSpace coordinate conversion and PDF
+      # pre-validation, so all three platforms stay green without a PDFium binary.
 
       - name: cargo check
         run: cargo check --workspace

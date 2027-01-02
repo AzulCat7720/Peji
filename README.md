@@ -15,9 +15,10 @@
 - Tier 1 位图查看：PNG / JPEG / WebP
 - 静态 SVG / SVGZ 查看（`resvg`，缩放防抖后按目标分辨率重渲染）
 - 基础 PDF 查看（`pdfium-render`，多页翻页、`/page N`、缩放防抖重渲染；需外部 PDFium 动态库）
-- 视口缩放 / 平移 / 旋转（滚轮缩放、拖拽平移，`0` 适配窗口、`1` 实际大小、`R` 旋转）
+- PDF 矢量文本选择：拖拽框选高亮，`Ctrl+C` 或 `/copy` 复制到剪贴板，`Esc` 取消选择；扫描件/无文本层翻页提示后续 OCR 支持
+- 视口缩放 / 平移 / 旋转（滚轮缩放、拖拽平移，`0` 适配窗口、`1` 实际大小、`R` 旋转；PDF 中左键拖拽框选、中键拖拽平移）
 - 同目录图片切换（`←` / `→` / `Space`，右上角显示当前序号与文件名；多页 PDF 中左右键/PageUp/PageDown 先翻页，翻到头再切换文件）
-- 底部 `/` 命令栏：当前支持 `/zoom <factor>`、`/page <number>`、`/next`、`/prev`、`/fit`、`/rot`、`/quit`；终端式参数如 `/zoom 2.4`、`/goto 42`、`/open <路径>` 仍在打磨规划中
+- 底部 `/` 命令栏：当前支持 `/zoom <factor>`、`/page <number>`、`/copy`、`/next`、`/prev`、`/fit`、`/rot`、`/quit`；终端式参数如 `/zoom 2.4`、`/goto 42`、`/open <路径>` 仍在打磨规划中
 - 自动加载系统 CJK 字体（Windows / Linux / macOS），中文文件名可正常显示
 
 ## 构建与运行（Windows / Linux / macOS）

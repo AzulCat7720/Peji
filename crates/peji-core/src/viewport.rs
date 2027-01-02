@@ -295,6 +295,9 @@ impl Viewport {
             | Command::NextPage
             | Command::PreviousPage
             | Command::GoToPage { .. }
+            | Command::CopySelection
+            | Command::ClearSelection
+            | Command::SelectText { .. }
             | Command::Quit => false,
         }
     }

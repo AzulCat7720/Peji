@@ -68,6 +68,10 @@ pub fn parse_command(input: &str) -> Result<Command, CommandParseError> {
         }
         "zoom" => parse_zoom(&args),
         "page" => parse_page(&args),
+        "copy" => {
+            expect_no_arguments("copy", &args)?;
+            Ok(Command::CopySelection)
+        }
         _ => Err(CommandParseError::UnknownCommand(normalized)),
     }
 }
@@ -248,6 +252,16 @@ mod tests {
             parse_command("/zoom 2 3"),
             Err(CommandParseError::UnexpectedArguments("zoom".to_string()))
         );
+    }
+
+    #[test]
+    fn parses_copy_command_and_rejects_arguments() {
+        assert_eq!(parse_command("/copy"), Ok(Command::CopySelection));
+        assert_eq!(parse_command("copy"), Ok(Command::CopySelection));
+        assert!(matches!(
+            parse_command("/copy all"),
+            Err(CommandParseError::UnexpectedArguments(name)) if name == "copy"
+        ));
     }
 
     #[test]

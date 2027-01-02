@@ -260,6 +260,16 @@ pub enum Command {
     GoToPage {
         page: usize,
     },
+    /// Copy the current text selection to the clipboard. No-op (with a subtle
+    /// status hint) when nothing is selected.
+    CopySelection,
+    /// Cancel the current text selection.
+    ClearSelection,
+    /// Update a mouse drag text selection in `DocSpace`.
+    SelectText {
+        anchor: DocPoint,
+        cursor: DocPoint,
+    },
     Quit,
 }
 

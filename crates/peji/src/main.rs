@@ -11,19 +11,22 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-use core_types::{Command, DocPoint, DocSize, DocToViewMatrix, ViewPoint};
+use core_types::{Command, DocPoint, DocRect, DocSize, DocToViewMatrix, TextSpan, ViewPoint};
 use eframe::egui;
 use image_source::{DecodedImage, load_raster};
 use pdf_source::{
-    INITIAL_PDF_SCALE, PdfSource, is_pdf_path, load_pdf_document, render_pdf_page,
+    INITIAL_PDF_SCALE, PdfSource, extract_pdf_page_text, is_pdf_path, load_pdf_document,
+    render_pdf_page,
 };
-use peji_core::{PageCursor, Playlist, Viewport, parse_command};
+use peji_core::{PageCursor, Playlist, TextSelection, Viewport, parse_command, view_to_doc};
 use render_plan::plan_render;
 use svg_source::{
     INITIAL_SVG_SCALE, SvgDocument, is_svg_path, load_svg_document, render_svg_document,
 };
 
-const COMMAND_HINT: &str = "next | prev | zoom <factor> | page <number> | fit | rot | quit";
+const COMMAND_HINT: &str =
+    "next | prev | zoom <factor> | page <number> | copy | fit | rot | quit";
+const STATUS_MESSAGE_DURATION: Duration = Duration::from_secs(3);
 
 /// The command bar opens on the typed `/` character, not on a physical key.
 ///
@@ -76,6 +79,11 @@ impl CommandBar {
     }
 }
 
+struct StatusMessage {
+    text: String,
+    expires_at: Instant,
+}
+
 struct LoadedImage {
     texture: egui::TextureHandle,
     /// Logical document size in `DocSpace`.
@@ -97,6 +105,7 @@ enum JobOutcome {
         size: DocSize,
         svg: Option<Arc<SvgDocument>>,
         pdf: Option<Arc<PdfSource>>,
+        text_spans: Vec<TextSpan>,
         notice: Option<String>,
     },
     Rerender {
@@ -104,6 +113,7 @@ enum JobOutcome {
         size: DocSize,
         notice: Option<String>,
         reset_viewport: bool,
+        text_spans: Option<Vec<TextSpan>>,
     },
 }
 
@@ -169,6 +179,7 @@ impl ImageLoader {
                     size,
                     notice: render.notice,
                     reset_viewport: false,
+                    text_spans: None,
                 })
                 .map_err(|error| error.to_string());
             let _ = sender.send(LoadResult { id, path, outcome });
@@ -192,11 +203,18 @@ impl ImageLoader {
 
         std::thread::spawn(move || {
             let outcome = render_pdf_page(&source, page, scale)
-                .map(|render| JobOutcome::Rerender {
-                    image: render.image,
-                    size: render.size,
-                    notice: render.notice,
-                    reset_viewport,
+                .map(|render| {
+                    // Text geometry only changes on page change; zoom re-renders
+                    // reuse the DocSpace spans already cached in the UI state.
+                    let text_spans = reset_viewport
+                        .then(|| extract_pdf_page_text(&source, page).unwrap_or_default());
+                    JobOutcome::Rerender {
+                        image: render.image,
+                        size: render.size,
+                        notice: render.notice,
+                        reset_viewport,
+                        text_spans,
+                    }
                 })
                 .map_err(|error| error.to_string());
             let _ = sender.send(LoadResult { id, path, outcome });
@@ -220,16 +238,19 @@ fn load_document(path: &Path) -> Result<JobOutcome, String> {
             size,
             svg: Some(document),
             pdf: None,
+            text_spans: Vec::new(),
             notice: render.notice,
         })
     } else if is_pdf_path(path) {
         let (source, render) =
             load_pdf_document(path, INITIAL_PDF_SCALE).map_err(|error| error.to_string())?;
+        let text_spans = extract_pdf_page_text(&source, 1).unwrap_or_default();
         Ok(JobOutcome::Document {
             image: render.image,
             size: render.size,
             svg: None,
             pdf: Some(source),
+            text_spans,
             notice: render.notice,
         })
     } else {
@@ -240,6 +261,7 @@ fn load_document(path: &Path) -> Result<JobOutcome, String> {
             size,
             svg: None,
             pdf: None,
+            text_spans: Vec::new(),
             notice: None,
         })
     }
@@ -259,6 +281,9 @@ struct PejiApp {
     pdf_page: Option<PageCursor>,
     last_rerender_scale: Option<f64>,
     rerender_due: Option<Instant>,
+    text_selection: TextSelection,
+    selection_drag_anchor: Option<DocPoint>,
+    status: Option<StatusMessage>,
 }
 
 impl PejiApp {
@@ -289,7 +314,18 @@ impl PejiApp {
             pdf_page: None,
             last_rerender_scale: None,
             rerender_due: None,
+            text_selection: TextSelection::new(),
+            selection_drag_anchor: None,
+            status: None,
         }
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, ctx: &egui::Context) {
+        self.status = Some(StatusMessage {
+            text: text.into(),
+            expires_at: Instant::now() + STATUS_MESSAGE_DURATION,
+        });
+        ctx.request_repaint_after(STATUS_MESSAGE_DURATION);
     }
 
     fn poll_loader(&mut self, ctx: &egui::Context) {
@@ -311,6 +347,7 @@ impl PejiApp {
                 size,
                 svg,
                 pdf,
+                text_spans,
                 notice,
             }) => {
                 let page_cursor = pdf
@@ -329,6 +366,9 @@ impl PejiApp {
                     notice,
                 });
                 self.pdf_page = page_cursor;
+                self.text_selection.set_spans(text_spans);
+                self.selection_drag_anchor = None;
+                self.status = None;
                 self.viewport = None;
                 self.error = None;
                 self.pending_rerender_id = None;
@@ -342,6 +382,9 @@ impl PejiApp {
                 self.viewport = None;
                 self.error = Some(message);
                 self.pdf_page = None;
+                self.text_selection.set_spans(Vec::new());
+                self.selection_drag_anchor = None;
+                self.status = None;
                 self.pending_rerender_id = None;
                 self.page_change_pending = false;
                 self.last_rerender_scale = None;
@@ -357,6 +400,7 @@ impl PejiApp {
                 size,
                 notice,
                 reset_viewport,
+                text_spans,
             }) => {
                 let mut reset = false;
                 if let Some(loaded) = self
@@ -376,6 +420,11 @@ impl PejiApp {
                     loaded.pixel_height = image.height;
                     loaded.notice = notice;
                     reset = reset_viewport;
+                }
+                if let Some(spans) = text_spans {
+                    self.text_selection.set_spans(spans);
+                    self.selection_drag_anchor = None;
+                    self.status = None;
                 }
                 self.page_change_pending = false;
                 if reset {
@@ -408,6 +457,9 @@ impl PejiApp {
         self.page_change_pending = false;
         self.last_rerender_scale = None;
         self.rerender_due = None;
+        self.text_selection.clear();
+        self.selection_drag_anchor = None;
+        self.status = None;
         if let Some(path) = self.playlist.current_path().map(Path::to_path_buf) {
             self.pending_document_id = Some(self.loader.request_document(path, ctx));
         }
@@ -517,6 +569,9 @@ impl PejiApp {
         self.page_change_pending = true;
         self.last_rerender_scale = None;
         self.rerender_due = None;
+        self.text_selection.clear();
+        self.selection_drag_anchor = None;
+        self.status = None;
     }
 
     fn advance_page_or_file(&mut self, forward: bool, ctx: &egui::Context) {
@@ -573,6 +628,24 @@ impl PejiApp {
             Command::NextPage => self.advance_page_or_file(true, ctx),
             Command::PreviousPage => self.advance_page_or_file(false, ctx),
             Command::GoToPage { page } => self.go_to_pdf_page(page, ctx),
+            Command::CopySelection => {
+                let text = self.text_selection.selected_text().to_owned();
+                if text.is_empty() {
+                    self.set_status("No text selected to copy", ctx);
+                } else {
+                    let count = text.chars().count();
+                    ctx.copy_text(text);
+                    self.set_status(format!("Copied {count} characters"), ctx);
+                }
+            }
+            Command::ClearSelection => {
+                self.text_selection.clear();
+                self.selection_drag_anchor = None;
+                self.status = None;
+            }
+            Command::SelectText { anchor, cursor } => {
+                self.text_selection.select_box(anchor, cursor);
+            }
             Command::Zoom { .. }
             | Command::ActualSize
             | Command::ZoomTo { .. }
@@ -644,7 +717,23 @@ impl PejiApp {
 
     fn handle_shortcuts(&mut self, ui: &mut egui::Ui) {
         let mut commands = Vec::new();
+        // egui-winit turns Ctrl/Cmd+C into `Event::Copy` before key events;
+        // also check the key shortcut directly for integrators that don't.
+        let copy_event = ui.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Copy))
+        });
+        if copy_event
+            || ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
+        {
+            commands.push(Command::CopySelection);
+        }
         ui.input(|input| {
+            if input.key_pressed(egui::Key::Escape) {
+                commands.push(Command::ClearSelection);
+            }
             if input.key_pressed(egui::Key::Num0) {
                 commands.push(Command::FitToWindow);
             }
@@ -676,15 +765,18 @@ impl PejiApp {
                 f64::from(view_rect.height().max(0.0)),
             );
             let image_size = self.image.as_ref().map(|image| image.size);
+            let mut selection_finished = false;
 
             if let Some(size) = image_size
                 && valid_view
             {
-                if self.viewport.is_none() {
+                let viewport = self.viewport.get_or_insert_with(|| {
                     let mut viewport = Viewport::new();
                     viewport.fit(size, view_size);
-                    self.viewport = Some(viewport);
-                }
+                    viewport
+                });
+                let doc_to_view = viewport.output(size, view_size).doc_to_view;
+                let is_pdf = self.image.as_ref().is_some_and(|image| image.pdf.is_some());
 
                 let response = ui.interact(
                     view_rect,
@@ -696,7 +788,57 @@ impl PejiApp {
                     self.pending_commands.push(Command::FitToWindow);
                 }
 
-                if response.dragged_by(egui::PointerButton::Primary) {
+                if response.dragged_by(egui::PointerButton::Middle) {
+                    let delta = response.drag_delta();
+                    if delta != egui::Vec2::ZERO {
+                        self.pending_commands.push(Command::Pan {
+                            dx: f64::from(delta.x),
+                            dy: f64::from(delta.y),
+                        });
+                    }
+                }
+
+                if is_pdf {
+                    if response.drag_started_by(egui::PointerButton::Primary) {
+                        let start = ui
+                            .input(|input| input.pointer.press_origin())
+                            .or_else(|| response.interact_pointer_pos());
+                        if let Some(start) = start
+                            && let Some(doc_point) =
+                                pointer_to_doc(view_rect, doc_to_view, start)
+                        {
+                            self.selection_drag_anchor = Some(doc_point);
+                            self.pending_commands.push(Command::SelectText {
+                                anchor: doc_point,
+                                cursor: doc_point,
+                            });
+                        }
+                    }
+
+                    if response.dragged_by(egui::PointerButton::Primary)
+                        && let Some(anchor) = self.selection_drag_anchor
+                        && let Some(pointer) = response.interact_pointer_pos()
+                        && let Some(cursor) = pointer_to_doc(view_rect, doc_to_view, pointer)
+                    {
+                        self.pending_commands.push(Command::SelectText { anchor, cursor });
+                    }
+
+                    if response.drag_stopped_by(egui::PointerButton::Primary) {
+                        if let Some(anchor) = self.selection_drag_anchor.take() {
+                            let pointer = response.interact_pointer_pos().or_else(|| {
+                                ui.input(|input| input.pointer.interact_pos())
+                            });
+                            if let Some(pointer) = pointer
+                                && let Some(cursor) =
+                                    pointer_to_doc(view_rect, doc_to_view, pointer)
+                            {
+                                self.pending_commands
+                                    .push(Command::SelectText { anchor, cursor });
+                            }
+                        }
+                        selection_finished = true;
+                    }
+                } else if response.dragged_by(egui::PointerButton::Primary) {
                     let delta = response.drag_delta();
                     if delta != egui::Vec2::ZERO {
                         self.pending_commands.push(Command::Pan {
@@ -747,6 +889,17 @@ impl PejiApp {
                 self.apply_command(command, view_size, ui.ctx());
             }
 
+            if selection_finished
+                && self.image.as_ref().is_some_and(|image| image.pdf.is_some())
+                && self.text_selection.selected_count() == 0
+                && !self.text_selection.has_text_layer()
+            {
+                self.set_status(
+                    "No selectable text on this page (scanned PDF?); OCR support is planned.",
+                    ui.ctx(),
+                );
+            }
+
             if valid_view && let Some(size) = self.image.as_ref().map(|image| image.size) {
                 if self.viewport.is_none() {
                     let mut viewport = Viewport::new();
@@ -773,6 +926,17 @@ impl PejiApp {
                         output.doc_to_view,
                         output.draw_rect,
                     );
+                    if image.pdf.is_some() {
+                        let boxes = self.text_selection.selected_boxes();
+                        if !boxes.is_empty() {
+                            draw_selection_overlay(
+                                ui,
+                                view_rect.min,
+                                output.doc_to_view,
+                                &boxes,
+                            );
+                        }
+                    }
                 }
             } else if let Some(message) = &self.error {
                 let color = ui.visuals().error_fg_color;
@@ -812,6 +976,7 @@ impl PejiApp {
         let page_label = self
             .pdf_page
             .map(|cursor| format!("Page {} / {}", cursor.current_page(), cursor.total()));
+        let status = self.status.as_ref().map(|status| status.text.as_str());
 
         egui::Area::new(egui::Id::unique("peji_location"))
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-8.0, 8.0))
@@ -825,6 +990,14 @@ impl PejiApp {
                     if let Some(notice) = notice {
                         ui.set_max_width(360.0);
                         ui.label(egui::RichText::new(notice).color(ui.visuals().warn_fg_color));
+                    }
+                    if let Some(status) = status {
+                        ui.set_max_width(360.0);
+                        ui.label(
+                            egui::RichText::new(status)
+                                .small()
+                                .color(ui.visuals().warn_fg_color),
+                        );
                     }
                 });
             });
@@ -860,6 +1033,13 @@ fn to_color_image(decoded: &DecodedImage) -> egui::ColorImage {
 impl eframe::App for PejiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self
+            .status
+            .as_ref()
+            .is_some_and(|status| Instant::now() >= status.expires_at)
+        {
+            self.status = None;
+        }
         self.poll_loader(&ctx);
 
         self.handle_command_bar_input(ui);
@@ -872,6 +1052,47 @@ impl eframe::App for PejiApp {
 
         self.draw_central_panel(ui);
         self.draw_location_overlay(ui);
+    }
+}
+
+fn pointer_to_doc(
+    view_rect: egui::Rect,
+    doc_to_view: DocToViewMatrix,
+    pointer: egui::Pos2,
+) -> Option<DocPoint> {
+    let view_point = ViewPoint::new(
+        f64::from(pointer.x - view_rect.min.x),
+        f64::from(pointer.y - view_rect.min.y),
+    );
+    view_to_doc(&doc_to_view, view_point)
+}
+
+fn draw_selection_overlay(
+    ui: &egui::Ui,
+    origin: egui::Pos2,
+    doc_to_view: DocToViewMatrix,
+    boxes: &[DocRect],
+) {
+    let highlight = egui::Color32::from_rgba_unmultiplied(64, 132, 244, 96);
+    for rect in boxes {
+        let corners = [
+            DocPoint::new(rect.x, rect.y),
+            DocPoint::new(rect.x + rect.width, rect.y),
+            DocPoint::new(rect.x + rect.width, rect.y + rect.height),
+            DocPoint::new(rect.x, rect.y + rect.height),
+        ];
+        let points: Vec<egui::Pos2> = corners
+            .into_iter()
+            .map(|corner| {
+                let view_point = doc_to_view.doc_to_view(corner);
+                origin + egui::vec2(view_point.x as f32, view_point.y as f32)
+            })
+            .collect();
+        ui.painter().add(egui::Shape::convex_polygon(
+            points,
+            highlight,
+            egui::Stroke::NONE,
+        ));
     }
 }
 

@@ -12,10 +12,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use core_types::DocSize;
+use core_types::{DocSize, TextSpan};
 use pdfium_render::prelude::{
     PdfDocument, PdfRenderConfig, Pdfium, PdfiumError, PdfiumInternalError, Pixels,
 };
+use peji_core::pdf_char_to_text_span;
 
 use crate::image_source::DecodedImage;
 use crate::platform;
@@ -309,6 +310,66 @@ pub fn render_pdf_page(
         size,
         notice: plan.notice("PDF"),
     })
+}
+
+/// Extract the page's selectable text as character [`TextSpan`]s in `DocSpace`.
+///
+/// PDFium char boxes use bottom-left-origin page coordinates; conversion to
+/// Peji's top-left `DocSpace` is performed by `peji-core`. Whitespace glyphs
+/// are skipped because reading-order text assembly infers spaces/newlines from
+/// geometry (and avoids inserting spaces between CJK characters).
+pub fn extract_pdf_page_text(
+    source: &PdfSource,
+    page_number: usize,
+) -> Result<Vec<TextSpan>, PdfError> {
+    let page_index = page_number
+        .checked_sub(1)
+        .ok_or_else(|| PdfError::Render {
+            reason: "page numbers are 1-based".to_string(),
+        })?;
+    let size = source
+        .page_sizes
+        .get(page_index)
+        .copied()
+        .ok_or_else(|| PdfError::Render {
+            reason: format!("page {page_number} is out of range"),
+        })?;
+
+    let page = source
+        .document
+        .pages()
+        .get(page_index as i32)
+        .map_err(|error| PdfError::Render {
+            reason: format!("unable to load page {page_number}: {error}"),
+        })?;
+    let text = page.text().map_err(|error| PdfError::Render {
+        reason: format!("unable to read text on page {page_number}: {error}"),
+    })?;
+
+    let mut spans = Vec::with_capacity(text.len().max(0) as usize);
+    for ch in text.chars().iter() {
+        let Some(c) = ch.unicode_char() else {
+            continue;
+        };
+        if c == '\0' || c == '\u{feff}' || c.is_whitespace() {
+            continue;
+        }
+        let bounds = match ch.tight_bounds().or_else(|_| ch.loose_bounds()) {
+            Ok(bounds) => bounds,
+            Err(_) => continue,
+        };
+        if let Some(span) = pdf_char_to_text_span(
+            c,
+            f64::from(bounds.left().value),
+            f64::from(bounds.bottom().value),
+            f64::from(bounds.right().value),
+            f64::from(bounds.top().value),
+            size.height,
+        ) {
+            spans.push(span);
+        }
+    }
+    Ok(spans)
 }
 
 /// Bind to the resolved PDFium library once and keep a process-wide engine.
