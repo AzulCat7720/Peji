@@ -54,6 +54,8 @@ pub enum OcrCommand {
     Off,
     List,
     Use { plan: String },
+    /// `/ocr page`: run whole-page OCR on the current document/page.
+    Page,
 }
 
 /// Metadata panel and `.xmp` sidecar editing commands parsed from `/meta ...`.
@@ -569,7 +571,7 @@ fn parse_meta_unset(args: &[String]) -> Result<MetaCommand, CommandParseError> {
     Ok(MetaCommand::Unset(field))
 }
 
-/// Parse an `/ocr on|off|list|use <scheme>` command.
+/// Parse an `/ocr on|off|list|use <scheme>|page` command.
 ///
 /// Accepts input with or without the leading `/` trigger, matching
 /// [`parse_command`]. Non-OCR command names yield
@@ -582,7 +584,7 @@ pub fn parse_ocr_command(input: &str) -> Result<OcrCommand, CommandParseError> {
     }
     let Some(subcommand) = args.first() else {
         return Err(CommandParseError::MissingArgument(
-            "/ocr on|off|list|use <scheme>",
+            "/ocr on|off|list|use <scheme>|page",
         ));
     };
     let rest = &args[1..];
@@ -607,6 +609,10 @@ pub fn parse_ocr_command(input: &str) -> Result<OcrCommand, CommandParseError> {
                 }),
                 _ => Err(CommandParseError::UnexpectedArguments("ocr use".to_string())),
             }
+        }
+        "page" => {
+            expect_no_arguments("ocr page", rest)?;
+            Ok(OcrCommand::Page)
         }
         other => Err(CommandParseError::UnknownCommand(format!("ocr {other}"))),
     }
@@ -899,6 +905,11 @@ mod tests {
                 plan: "pp-ocrv6-tiny".to_string()
             })
         );
+        assert_eq!(parse_ocr_command("/ocr page"), Ok(OcrCommand::Page));
+        assert_eq!(
+            parse_command_bar("/ocr page"),
+            Ok(CommandBarCommand::Ocr(OcrCommand::Page))
+        );
         assert_eq!(
             parse_command_bar("/ocr use PP-OCRv6 Tiny"),
             Err(CommandParseError::UnexpectedArguments(
@@ -924,7 +935,13 @@ mod tests {
         assert_eq!(
             parse_ocr_command("/ocr"),
             Err(CommandParseError::MissingArgument(
-                "/ocr on|off|list|use <scheme>"
+                "/ocr on|off|list|use <scheme>|page"
+            ))
+        );
+        assert_eq!(
+            parse_ocr_command("/ocr page now"),
+            Err(CommandParseError::UnexpectedArguments(
+                "ocr page".to_string()
             ))
         );
         assert_eq!(

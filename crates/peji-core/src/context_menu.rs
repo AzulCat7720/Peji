@@ -5,6 +5,7 @@
 pub enum ContextMenuAction {
     CopySelection,
     OcrSelection,
+    OcrPage,
     Metadata,
     FitToWindow,
     ActualSize,
@@ -14,9 +15,10 @@ pub enum ContextMenuAction {
 }
 
 impl ContextMenuAction {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::CopySelection,
         Self::OcrSelection,
+        Self::OcrPage,
         Self::Metadata,
         Self::FitToWindow,
         Self::ActualSize,
@@ -29,6 +31,7 @@ impl ContextMenuAction {
         match self {
             Self::CopySelection => "复制选中文本",
             Self::OcrSelection => "OCR 识别选区",
+            Self::OcrPage => "整页 OCR",
             Self::Metadata => "元数据",
             Self::FitToWindow => "适应窗口",
             Self::ActualSize => "实际大小",
@@ -72,6 +75,13 @@ pub fn context_menu_items(state: ContextMenuState) -> Vec<ContextMenuItem> {
                         (false, Some("OCR 未启用 (/ocr on)"))
                     } else if !state.has_selection {
                         (false, Some("需先选择区域"))
+                    } else {
+                        (true, None)
+                    }
+                }
+                ContextMenuAction::OcrPage => {
+                    if !state.ocr_enabled {
+                        (false, Some("OCR 未启用 (/ocr on)"))
                     } else {
                         (true, None)
                     }
@@ -147,6 +157,25 @@ mod tests {
         let ocr = item(&items, ContextMenuAction::OcrSelection);
         assert!(ocr.enabled);
         assert_eq!(ocr.disabled_reason, None);
+    }
+
+    #[test]
+    fn ocr_page_is_disabled_when_ocr_off_and_enabled_without_selection_otherwise() {
+        let items = context_menu_items(ContextMenuState {
+            has_selection: false,
+            ocr_enabled: false,
+        });
+        let page = item(&items, ContextMenuAction::OcrPage);
+        assert!(!page.enabled);
+        assert_eq!(page.disabled_reason, Some("OCR 未启用 (/ocr on)"));
+
+        let items = context_menu_items(ContextMenuState {
+            has_selection: false,
+            ocr_enabled: true,
+        });
+        let page = item(&items, ContextMenuAction::OcrPage);
+        assert!(page.enabled);
+        assert_eq!(page.disabled_reason, None);
     }
 
     #[test]

@@ -31,12 +31,12 @@ pub const DEFAULT_OCR_CONFIDENCE_THRESHOLD: f32 = 0.5;
 
 /// One detected text-line box in region-local pixel coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct DetectionBox {
-    x0: f32,
-    y0: f32,
-    x1: f32,
-    y1: f32,
-    score: f32,
+pub(crate) struct DetectionBox {
+    pub(crate) x0: f32,
+    pub(crate) y0: f32,
+    pub(crate) x1: f32,
+    pub(crate) y1: f32,
+    pub(crate) score: f32,
 }
 
 struct RecognitionModel {
@@ -107,6 +107,23 @@ impl PpOcrBackend {
 
     pub fn min_confidence(&self) -> f32 {
         self.min_confidence
+    }
+
+    pub(crate) fn detect_region(
+        &self,
+        region: &OcrImageRegion<'_>,
+    ) -> Result<Vec<DetectionBox>, OcrError> {
+        region.validate()?;
+        self.detect_boxes(region)
+    }
+
+    pub(crate) fn recognize_line(
+        &self,
+        region: &OcrImageRegion<'_>,
+        bbox: &DetectionBox,
+    ) -> Result<Option<(String, f32)>, OcrError> {
+        region.validate()?;
+        self.recognize_box(region, bbox)
     }
 
     fn detect_boxes(&self, region: &OcrImageRegion<'_>) -> Result<Vec<DetectionBox>, OcrError> {

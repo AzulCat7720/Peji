@@ -11,9 +11,12 @@ use crate::command::OcrCommand;
 
 use super::{
     DEFAULT_OCR_CONFIDENCE_THRESHOLD, OcrBackend, OcrDownloadProgress, OcrError, OcrImageRegion,
-    OcrPlan, OcrPlanStatus, OcrRegistry, OcrSettings, PpOcrBackend, determine_plan_status,
+    OcrPageProgress, OcrPlan, OcrPlanStatus, OcrRegistry, OcrSettings, PpOcrBackend,
+    determine_plan_status,
     download::download_and_install_plan_cancellable,
+    page::{OcrLineBox, recognize_page_with},
     plan_directory,
+    ppocr::DetectionBox,
     storage::format_size,
 };
 
@@ -470,6 +473,9 @@ impl OcrService {
                     "OCR scheme '{plan_name}' ({plan_id}) is already downloading; run /ocr list to check progress."
                 )),
             },
+            OcrCommand::Page => Err(OcrError::InvalidInput(
+                "/ocr page is handled by the UI shell for the current document".to_string(),
+            )),
         }
     }
 
@@ -607,6 +613,66 @@ impl OcrService {
         region: &OcrImageRegion<'_>,
     ) -> Result<OcrRecognition, OcrError> {
         let start = std::time::Instant::now();
+        let (_, backend) = self.current_plan_backend()?;
+        let spans = backend.recognize(region)?;
+        Ok(OcrRecognition {
+            spans,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Run whole-page OCR on the current document image using the current
+    /// scheme. The image is tiled according to the detector's max-side limit
+    /// with overlap, overlapping line boxes are merged, and results are mapped
+    /// to `DocSpace`. Calls `progress` after each tile/line and polls
+    /// `cancelled` between steps so callers can cancel from another thread.
+    pub fn recognize_current_page(
+        &self,
+        region: &OcrImageRegion<'_>,
+        doc_size: core_types::DocSize,
+        progress: &mut dyn FnMut(OcrPageProgress),
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<OcrRecognition, OcrError> {
+        let start = std::time::Instant::now();
+        let (plan, backend) = self.current_plan_backend()?;
+        let limit_side_len = plan.pipeline.detector.limit_side_len;
+        let spans = recognize_page_with(
+            region,
+            doc_size,
+            limit_side_len,
+            progress,
+            cancelled,
+            |_tile, tile_region| {
+                Ok(backend
+                    .detect_region(tile_region)?
+                    .into_iter()
+                    .map(|bbox| OcrLineBox {
+                        x0: bbox.x0,
+                        y0: bbox.y0,
+                        x1: bbox.x1,
+                        y1: bbox.y1,
+                        score: bbox.score,
+                    })
+                    .collect())
+            },
+            |full_region, line| {
+                let bbox = DetectionBox {
+                    x0: line.x0,
+                    y0: line.y0,
+                    x1: line.x1,
+                    y1: line.y1,
+                    score: line.score,
+                };
+                backend.recognize_line(full_region, &bbox)
+            },
+        )?;
+        Ok(OcrRecognition {
+            spans,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    fn current_plan_backend(&self) -> Result<(OcrPlan, Arc<PpOcrBackend>), OcrError> {
         let (enabled, current_plan) = {
             let state = self.lock_state();
             (state.settings.enabled, state.settings.current_plan.clone())
@@ -645,13 +711,8 @@ impl OcrService {
                 plan.id
             )));
         }
-
         let backend = self.backend_for_plan(&plan)?;
-        let spans = backend.recognize(region)?;
-        Ok(OcrRecognition {
-            spans,
-            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-        })
+        Ok((plan, backend))
     }
 
     fn backend_for_plan(&self, plan: &OcrPlan) -> Result<Arc<PpOcrBackend>, OcrError> {

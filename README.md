@@ -1,6 +1,6 @@
 # Peji
 
-面向 **Windows + Linux + macOS** 的轻量 Rust 图片查看器，当前版本 v0.5.0（轻量端 MVP）。macOS 目前仅通过 CI 编译/测试验证，尚未经过实机测试。
+面向 **Windows + Linux + macOS** 的轻量 Rust 图片查看器，当前版本 v0.6.0（轻量端 MVP）。macOS 目前仅通过 CI 编译/测试验证，尚未经过实机测试。
 
 >项目建设中...
 >
@@ -10,12 +10,13 @@
 
 <img width="100%" height="100%" alt="Peji_01" src="https://github.com/user-attachments/assets/34fdb369-02b7-4e44-a4b8-84e14483b7c1" />
 
-## 当前功能（v0.5.0）
+## 当前功能（v0.6.0）
 
 - Tier 1 位图查看：PNG / JPEG / WebP
 - 静态 SVG / SVGZ 查看（`resvg`，缩放防抖后按目标分辨率重渲染）
 - 基础 PDF 查看（`pdfium-render`，多页翻页、`/page N`、缩放防抖重渲染；需外部 PDFium 动态库）
-- PDF 矢量文本选择：拖拽框选高亮，`Ctrl+C` 或 `/copy` 复制到剪贴板，`Esc` 取消选择；扫描件/无文本层翻页提示后续 OCR 支持
+- PDF 矢量文本选择：拖拽框选高亮，`Ctrl+C` 或 `/copy` 复制到剪贴板，`Esc` 取消选择；扫描件/无文本层页面支持整页 OCR
+- OCR 框选与整页识别：纯 Rust `rten` 加载官方 PaddlePaddle ONNX（PP-OCRv6 Tiny 中英、PP-OCRv5 Mobile 多语言）；支持 `/ocr page`、右键「整页 OCR」与 `Ctrl+Shift+O`，大图按检测上限分块去重、后台进度与取消，结果进入 `TextSelection` 可高亮、拖选子集与 `Ctrl+C` 复制全文
 - 视口缩放 / 平移 / 旋转（滚轮缩放、拖拽平移，`0` 适配窗口、`1` 实际大小、`R` 旋转；PDF 中左键拖拽框选、中键拖拽平移）
 - 同目录图片切换（`←` / `→` / `Space`，右上角显示当前序号与文件名；多页 PDF 中左右键/PageUp/PageDown 先翻页，翻到头再切换文件）
 - 底部 `/` 命令栏：当前支持 `/zoom <factor>`、`/page <number>`、`/copy`、`/next`、`/prev`、`/fit`、`/rot`、`/quit`；终端式参数如 `/zoom 2.4`、`/goto 42`、`/open <路径>` 仍在打磨规划中

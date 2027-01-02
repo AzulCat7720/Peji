@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "core-types"
-version = "0.5.0"
+version = "0.6.0"
 
 [[package]]
 name = "cpufeatures"
@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "peji"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "core-types",
  "eframe",
@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "peji-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "core-types",
  "flate2",

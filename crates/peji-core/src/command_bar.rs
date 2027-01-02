@@ -399,9 +399,14 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
     },
     CommandDoc {
         name: "ocr",
-        summary: "Manage OCR: on, off, list or use a scheme.",
-        usage: "/ocr on|off|list|use <scheme>",
-        examples: &["/ocr on", "/ocr list", "/ocr use pp-ocrv6-tiny"],
+        summary: "Manage OCR: on, off, list, use a scheme, or recognize the whole page.",
+        usage: "/ocr on|off|list|use <scheme>|page",
+        examples: &[
+            "/ocr on",
+            "/ocr list",
+            "/ocr use pp-ocrv6-tiny",
+            "/ocr page",
+        ],
     },
     CommandDoc {
         name: "meta",
@@ -494,6 +499,7 @@ const SUBCOMMAND_COMPLETIONS: &[&str] = &[
     "ocr off",
     "ocr list",
     "ocr use",
+    "ocr page",
     "meta copy",
     "meta gps",
     "meta diff",
@@ -724,7 +730,7 @@ mod tests {
         assert_eq!(completion_candidates("got"), vec!["goto"]);
 
         let ocr = completion_candidates("ocr ");
-        for expected in ["ocr on", "ocr off", "ocr list", "ocr use"] {
+        for expected in ["ocr on", "ocr off", "ocr list", "ocr use", "ocr page"] {
             assert!(ocr.contains(&expected.to_string()), "ocr candidates: {ocr:?}");
         }
         assert_eq!(

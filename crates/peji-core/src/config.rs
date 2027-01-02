@@ -275,6 +275,7 @@ pub enum Action {
     PrevFile,
     CommandBar,
     Copy,
+    OcrPage,
     ZoomIn,
     ZoomOut,
     FitToWindow,
@@ -288,11 +289,12 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 14] = [
+    pub const ALL: [Action; 15] = [
         Action::NextFile,
         Action::PrevFile,
         Action::CommandBar,
         Action::Copy,
+        Action::OcrPage,
         Action::ZoomIn,
         Action::ZoomOut,
         Action::FitToWindow,
@@ -311,6 +313,7 @@ impl Action {
             Self::PrevFile => "prev_file",
             Self::CommandBar => "command_bar",
             Self::Copy => "copy",
+            Self::OcrPage => "ocr_page",
             Self::ZoomIn => "zoom_in",
             Self::ZoomOut => "zoom_out",
             Self::FitToWindow => "fit_to_window",
@@ -330,6 +333,7 @@ impl Action {
             "prev_file" | "previous_file" | "prev" => Some(Self::PrevFile),
             "command_bar" => Some(Self::CommandBar),
             "copy" => Some(Self::Copy),
+            "ocr_page" => Some(Self::OcrPage),
             "zoom_in" => Some(Self::ZoomIn),
             "zoom_out" => Some(Self::ZoomOut),
             "fit_to_window" | "fit" => Some(Self::FitToWindow),
@@ -346,7 +350,8 @@ impl Action {
 
     /// Fixed command translation. `CommandBar`, `ZoomIn` and `ZoomOut` need
     /// UI context (opening the prompt / a zoom anchor) and are handled by the
-    /// shell using the shared [`Command`] variants.
+    /// shell using the shared [`Command`] variants. `OcrPage` needs document
+    /// pixel/rendered-page context and is dispatched directly by the shell.
     pub fn to_command(self) -> Option<Command> {
         match self {
             Self::NextFile => Some(Command::NextPage),
@@ -358,6 +363,7 @@ impl Action {
             Self::ClearSelection => Some(Command::ClearSelection),
             Self::Quit => Some(Command::Quit),
             Self::CommandBar
+            | Self::OcrPage
             | Self::ZoomIn
             | Self::ZoomOut
             | Self::Settings
@@ -440,6 +446,7 @@ pub fn default_bindings() -> BTreeMap<Action, Vec<KeyBinding>> {
     map.insert(Action::PrevFile, vec![parse("Left"), parse("PageUp")]);
     map.insert(Action::CommandBar, vec![parse("/")]);
     map.insert(Action::Copy, vec![parse("Ctrl+C")]);
+    map.insert(Action::OcrPage, vec![parse("Ctrl+Shift+O")]);
     map.insert(Action::ZoomIn, vec![parse("Ctrl+Plus")]);
     map.insert(Action::ZoomOut, vec![parse("Ctrl+Minus")]);
     map.insert(Action::FitToWindow, vec![parse("0")]);
@@ -1343,6 +1350,8 @@ settings = {settings}
 toggle_toolbar = {toggle_toolbar}
 toggle_fullscreen = {toggle_fullscreen}
 copy = {copy}
+# Whole-page OCR of the current image or scanned PDF page.
+ocr_page = {ocr_page}
 zoom_in = {zoom_in}
 zoom_out = {zoom_out}
 fit_to_window = {fit_to_window}
@@ -1369,6 +1378,7 @@ backup = true
         settings = fmt_action(Action::Settings),
         toggle_toolbar = fmt_action(Action::ToggleToolbar),
         toggle_fullscreen = fmt_action(Action::ToggleFullscreen),
+        ocr_page = fmt_action(Action::OcrPage),
         copy = fmt_action(Action::Copy),
         zoom_in = fmt_action(Action::ZoomIn),
         zoom_out = fmt_action(Action::ZoomOut),
@@ -2106,6 +2116,18 @@ mod tests {
                 .keybindings
                 .action_for(&KeyBinding::parse("Ctrl+C").unwrap()),
             Some(Action::Copy)
+        );
+        assert_eq!(Action::parse("ocr_page"), Some(Action::OcrPage));
+        assert_eq!(
+            config
+                .keybindings
+                .action_for(&KeyBinding::parse("Ctrl+Shift+O").unwrap()),
+            Some(Action::OcrPage)
+        );
+        assert_eq!(Action::OcrPage.to_command(), None);
+        assert!(
+            render_default_config_toml()
+                .contains("ocr_page = \"Ctrl+Shift+O\"")
         );
         assert_eq!(
             config

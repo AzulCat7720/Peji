@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ use core_types::{Command, DocPoint, DocRect, DocSize, DocToViewMatrix, TextSpan,
 use eframe::egui;
 use image_source::{DecodedImage, load_raster, load_raster_thumbnail};
 use metadata_worker::MetadataLoader;
-use ocr_worker::{OcrJobResult, OcrWorker};
+use ocr_worker::{OcrJobResult, OcrJobTarget, OcrWorker};
 use pdf_source::{
     INITIAL_PDF_SCALE, PdfSource, extract_pdf_page_text, is_pdf_path, load_pdf_document,
     render_pdf_page, render_pdf_thumbnail,
@@ -32,10 +33,11 @@ use peji_core::{
     HelpCommand, HistoryNavigator, KeyBinding, KeyCode, LoadedConfig, MAX_HISTORY_LIMIT,
     MAX_THUMBNAIL_CACHE_LIMIT, MIN_HISTORY_LIMIT, MIN_THUMBNAIL_CACHE_LIMIT, MetaCommand,
     MetadataEditError, MetadataEditor, MetadataPatch, MetadataSource, ModifierTapTracker,
-    NavigationCommand, OcrCommand, OcrError, OcrPlanStatus, OcrService, OcrUseOutcome,
-    OperationKind, OperationOutcome, PageCursor, Playlist, TextSelection, ThemeColor, ThemeMode,
-    ThumbnailCache, ToolbarMode, UndoRecord, Viewport, WritebackManager, completion_candidates,
-    context_menu_items, crop_doc_region, format_size, help_overview, help_topic, is_tier1_path,
+    NavigationCommand, OcrCommand, OcrError, OcrPageStage, OcrPlanStatus, OcrService, OcrUseOutcome,
+    OperationKind, OperationOutcome, PageCursor, PageOcrDecision, Playlist, TextSelection,
+    ThemeColor, ThemeMode, ThumbnailCache, ToolbarMode, UndoRecord, Viewport, WritebackManager,
+    completion_candidates, context_menu_items, crop_doc_region, format_size, help_overview,
+    help_topic, is_tier1_path, page_ocr_decision,
     load_config, parse_command_bar_with_aliases, parse_hex_color, remove_alias,
     reset_all_keybindings, reset_keybinding, resolve_dropped_paths, save_alias, set_history_limit,
     set_keybinding, set_metadata_backup, set_theme_color, set_theme_mode,
@@ -734,6 +736,8 @@ struct PejiApp {
     ocr: Option<OcrService>,
     ocr_worker: OcrWorker,
     pending_ocr_request: Option<u64>,
+    pending_page_ocr_request: Option<u64>,
+    page_ocr_cancel: Option<Arc<AtomicBool>>,
     pending_ocr_commands: Vec<OcrCommand>,
     metadata_loader: MetadataLoader,
     pending_metadata_id: Option<u64>,
@@ -875,6 +879,8 @@ impl PejiApp {
             ocr,
             ocr_worker: OcrWorker::new(),
             pending_ocr_request: None,
+            pending_page_ocr_request: None,
+            page_ocr_cancel: None,
             pending_ocr_commands: Vec::new(),
             metadata_loader,
             pending_metadata_id,
@@ -1135,36 +1141,80 @@ impl PejiApp {
     }
 
     fn poll_ocr_worker(&mut self, ctx: &egui::Context) {
-        for result in self.ocr_worker.drain() {
-            if self.pending_ocr_request != Some(result.id) {
+        for update in self.ocr_worker.drain_progress() {
+            if self.pending_page_ocr_request != Some(update.id) {
                 continue;
             }
-            self.pending_ocr_request = None;
+            let text = match update.progress.stage {
+                OcrPageStage::Detecting => format!(
+                    "OCR 整页识别中：分块 {}/{}",
+                    update.progress.completed, update.progress.total
+                ),
+                OcrPageStage::Recognizing => format!(
+                    "OCR 整页识别中：识别行 {}/{}",
+                    update.progress.completed, update.progress.total
+                ),
+            };
+            self.set_status_with_duration(text, ctx, Duration::from_secs(300));
+        }
+        for result in self.ocr_worker.drain() {
+            let selection_match = self.pending_ocr_request == Some(result.id);
+            let page_match = self.pending_page_ocr_request == Some(result.id);
+            if !selection_match && !page_match {
+                continue;
+            }
+            if selection_match {
+                self.pending_ocr_request = None;
+            }
+            if page_match {
+                self.pending_page_ocr_request = None;
+                self.page_ocr_cancel = None;
+            }
             self.apply_ocr_result(result, ctx);
         }
     }
 
     fn apply_ocr_result(&mut self, result: OcrJobResult, ctx: &egui::Context) {
+        let is_page = matches!(result.target, OcrJobTarget::Page(_));
         match result.outcome {
             Ok(success) => {
                 if success.spans.is_empty() {
                     self.text_selection.set_spans(Vec::new());
-                    self.set_status("No text recognized in the selected region.", ctx);
+                    let message = if is_page {
+                        "No text recognized on this page."
+                    } else {
+                        "No text recognized in the selected region."
+                    };
+                    self.set_status(message, ctx);
                     return;
                 }
                 let line_count = success.spans.len();
                 self.text_selection.set_spans(success.spans);
-                let rect = result.selection_rect;
+                let rect = match result.target {
+                    OcrJobTarget::Selection(rect) | OcrJobTarget::Page(rect) => rect,
+                };
                 self.text_selection.select_box(
                     DocPoint::new(rect.x, rect.y),
                     DocPoint::new(rect.x + rect.width, rect.y + rect.height),
                 );
-                self.set_status(
-                    format!("OCR: recognized {line_count} line(s) in {:.0} ms", success.elapsed_ms),
-                    ctx,
-                );
+                let message = if is_page {
+                    format!(
+                        "OCR: recognized {line_count} line(s) in {:.2}s",
+                        success.elapsed_ms / 1000.0
+                    )
+                } else {
+                    format!(
+                        "OCR: recognized {line_count} line(s) in {:.0} ms",
+                        success.elapsed_ms
+                    )
+                };
+                self.set_status(message, ctx);
             }
             Err(error) => {
+                if matches!(error, OcrError::PageCancelled) {
+                    self.set_status("OCR 整页识别已取消", ctx);
+                    return;
+                }
                 self.text_selection.clear();
                 let message = match error {
                     OcrError::Disabled => {
@@ -1175,6 +1225,86 @@ impl PejiApp {
                 self.set_status(message, ctx);
             }
         }
+    }
+
+    fn cancel_page_ocr(&mut self, ctx: &egui::Context) {
+        if let Some(cancel) = &self.page_ocr_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if self.pending_page_ocr_request.is_some() {
+            self.set_status_with_duration(
+                "OCR 整页识别中：正在取消...",
+                ctx,
+                Duration::from_secs(30),
+            );
+        }
+    }
+
+    fn reset_page_ocr_state(&mut self) {
+        if let Some(cancel) = &self.page_ocr_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.pending_page_ocr_request = None;
+        self.page_ocr_cancel = None;
+    }
+
+    fn start_page_ocr(&mut self, ctx: &egui::Context) {
+        if self.pending_page_ocr_request.is_some() {
+            self.cancel_page_ocr(ctx);
+            return;
+        }
+        let Some(service) = self.ocr.clone() else {
+            self.set_status(
+                "OCR is unavailable: config directory not found on this platform",
+                ctx,
+            );
+            return;
+        };
+        if !service.enabled() {
+            self.set_status_error("OCR 未启用，请先运行 /ocr on", ctx);
+            return;
+        }
+        let Some(image) = self.image.as_ref() else {
+            self.set_status_error("No document is open", ctx);
+            return;
+        };
+        match page_ocr_decision(
+            image.svg.is_some(),
+            image.pdf.is_some(),
+            image.native_text_layer,
+        ) {
+            PageOcrDecision::HasNativeTextLayer => {
+                self.set_status(
+                    "当前页面已有原生文本层，优先使用原生选字（未运行整页 OCR）",
+                    ctx,
+                );
+                return;
+            }
+            PageOcrDecision::SvgUnsupported => {
+                self.set_status(
+                    "当前 SVG 暂无原生文本层，整页 OCR 仅支持位图或扫描版 PDF",
+                    ctx,
+                );
+                return;
+            }
+            PageOcrDecision::Eligible => {}
+        }
+        let pixels = Arc::clone(&image.pixels);
+        let doc_size = image.size;
+        self.text_selection.set_spans(Vec::new());
+        self.selection_drag_anchor = None;
+        self.ocr_drag_rect = None;
+        self.pending_ocr_request = None;
+        let (id, cancel) =
+            self.ocr_worker
+                .request_page(service, pixels, doc_size, ctx);
+        self.pending_page_ocr_request = Some(id);
+        self.page_ocr_cancel = Some(cancel);
+        self.set_status_with_duration(
+            "OCR 整页识别中：准备分块...",
+            ctx,
+            Duration::from_secs(300),
+        );
     }
 
     fn start_ocr_request(&mut self, selection: DocRect, ctx: &egui::Context) {
@@ -1205,6 +1335,11 @@ impl PejiApp {
                 return;
             }
         };
+        if self.pending_page_ocr_request.is_some() {
+            self.cancel_page_ocr(ctx);
+            self.pending_page_ocr_request = None;
+            self.page_ocr_cancel = None;
+        }
         self.text_selection.clear();
         self.pending_ocr_request = None;
         let id = self.ocr_worker.request(service, crop, ctx);
@@ -1252,6 +1387,7 @@ impl PejiApp {
                 self.selection_drag_anchor = None;
                 self.ocr_drag_rect = None;
                 self.pending_ocr_request = None;
+                self.reset_page_ocr_state();
                 self.viewport = None;
                 self.error = None;
                 self.pending_rerender_id = None;
@@ -1270,6 +1406,7 @@ impl PejiApp {
                 self.selection_drag_anchor = None;
                 self.ocr_drag_rect = None;
                 self.pending_ocr_request = None;
+                self.reset_page_ocr_state();
                 self.status = None;
                 self.pending_rerender_id = None;
                 self.page_change_pending = false;
@@ -1319,6 +1456,7 @@ impl PejiApp {
                     self.selection_drag_anchor = None;
                     self.ocr_drag_rect = None;
                     self.pending_ocr_request = None;
+                    self.reset_page_ocr_state();
                 }
                 self.page_change_pending = false;
                 if reset {
@@ -1356,6 +1494,7 @@ impl PejiApp {
         self.selection_drag_anchor = None;
         self.ocr_drag_rect = None;
         self.pending_ocr_request = None;
+        self.reset_page_ocr_state();
         if let Some(mut editor) = self.metadata_editor.take() {
             let stack = editor.take_undo_stack();
             if !stack.is_empty() {
@@ -1718,6 +1857,7 @@ impl PejiApp {
             Action::Settings => self.open_settings(),
             Action::ToggleToolbar => self.toggle_toolbar_mode(ctx),
             Action::ToggleFullscreen => self.toggle_fullscreen(ctx),
+            Action::OcrPage => self.start_page_ocr(ctx),
             Action::ZoomIn => self.pending_commands.push(Command::Zoom {
                 factor: 1.25,
                 anchor,
@@ -1726,6 +1866,9 @@ impl PejiApp {
                 factor: 1.0 / 1.25,
                 anchor,
             }),
+            Action::ClearSelection if self.pending_page_ocr_request.is_some() => {
+                self.cancel_page_ocr(ctx);
+            }
             Action::ClearSelection if self.metadata_panel_open => {
                 self.metadata_panel_open = false;
             }
@@ -1780,6 +1923,13 @@ impl PejiApp {
                 }
                 self.start_ocr_request(rect, ctx);
             }
+            ContextMenuAction::OcrPage => {
+                if !self.ocr.as_ref().is_some_and(|service| service.enabled()) {
+                    self.set_status_error("OCR 未启用，请先运行 /ocr on", ctx);
+                    return;
+                }
+                self.start_page_ocr(ctx);
+            }
             ContextMenuAction::Metadata => {
                 self.apply_meta_command(MetaCommand::Toggle, ctx);
             }
@@ -1794,6 +1944,10 @@ impl PejiApp {
     }
 
     fn apply_ocr_command(&mut self, command: OcrCommand, ctx: &egui::Context) {
+        if matches!(command, OcrCommand::Page) {
+            self.start_page_ocr(ctx);
+            return;
+        }
         let is_list = matches!(command, OcrCommand::List);
         let is_off = matches!(command, OcrCommand::Off);
         let invalidates_pending = !is_list;
@@ -1806,6 +1960,7 @@ impl PejiApp {
             self.ocr_drag_rect = None;
         }
         if is_off && result.is_ok() {
+            self.reset_page_ocr_state();
             let clear_ocr_spans = self
                 .image
                 .as_ref()
@@ -4629,12 +4784,20 @@ impl PejiApp {
                     .unwrap_or((false, false, false));
                 // SVG and PDF pages with a native text layer always prefer
                 // native vector selection. OCR only handles raster images and
-                // scanned PDF pages without a text layer.
+                // scanned PDF pages without a text layer. Once OCR spans exist,
+                // primary drag selects that text layer instead of drawing a new
+                // OCR box (a new box can still be OCR'd via the context menu).
                 let native_selection = is_svg || (is_pdf && has_native_text);
                 let ocr_eligible = !is_svg && (!is_pdf || !has_native_text);
-                let ocr_box_mode = ocr_eligible && ocr_enabled;
+                let ocr_has_text_layer = ocr_eligible && self.text_selection.has_text_layer();
+                let ocr_box_mode = ocr_eligible && ocr_enabled && !ocr_has_text_layer;
+                let ocr_text_select_mode =
+                    ocr_eligible && ocr_enabled && ocr_has_text_layer;
                 let scanned_pdf_hint_mode = is_pdf && !has_native_text && !ocr_enabled;
-                let selection_mode = native_selection || ocr_box_mode || scanned_pdf_hint_mode;
+                let selection_mode = native_selection
+                    || ocr_box_mode
+                    || ocr_text_select_mode
+                    || scanned_pdf_hint_mode;
 
                 let response = ui.interact(
                     view_rect,
@@ -4655,6 +4818,9 @@ impl PejiApp {
                                     self.shortcut_hint(Action::Copy)
                                 }
                                 ContextMenuAction::OcrSelection => "/ocr".to_string(),
+                                ContextMenuAction::OcrPage => {
+                                    self.shortcut_hint(Action::OcrPage)
+                                }
                                 ContextMenuAction::Metadata => "/meta".to_string(),
                                 ContextMenuAction::FitToWindow => {
                                     self.shortcut_hint(Action::FitToWindow)

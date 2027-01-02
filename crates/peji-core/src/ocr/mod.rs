@@ -7,6 +7,7 @@
 
 mod backend;
 mod download;
+mod page;
 mod ppocr;
 mod region;
 mod registry;
@@ -19,6 +20,10 @@ pub use backend::{
 };
 pub use download::{
     OcrDownloadProgress, download_and_install_plan, download_and_install_plan_cancellable,
+};
+pub use page::{
+    OcrLineBox, OcrPageProgress, OcrPageStage, OcrTile, PageOcrDecision, merge_line_boxes,
+    page_ocr_decision, pixel_box_to_doc_rect, plan_ocr_tiles,
 };
 pub use ppocr::{
     DEFAULT_OCR_CONFIDENCE_THRESHOLD, PpOcrBackend, parse_character_dict,

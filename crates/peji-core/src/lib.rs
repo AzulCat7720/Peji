@@ -67,12 +67,13 @@ pub use metadata_writeback::{
 pub use ocr::{
     CroppedOcrRegion, DEFAULT_OCR_CONFIDENCE_THRESHOLD, FakeOcrBackend, OcrBackend,
     OcrDetectorSpec, OcrDictFormat, OcrDownloadProgress, OcrError, OcrImageRegion, OcrModelFile,
-    OcrPaths, OcrPipelineSpec, OcrPlan, OcrPlanListing, OcrPlanStatus, OcrRecognition,
-    OcrRecognizerSpec, OcrRegistry, OcrScript, OcrService, OcrSettings, OcrUseOutcome,
-    PpOcrBackend, builtin_ocr_plans, crop_doc_region, determine_plan_status,
-    download_and_install_plan, download_and_install_plan_cancellable, filter_spans_by_confidence,
-    format_size, map_region_spans_to_doc_space, parse_character_dict,
-    parse_character_dict_with_format, plan_directory,
+    OcrLineBox, OcrPageProgress, OcrPageStage, OcrPaths, OcrPipelineSpec, OcrPlan,
+    OcrPlanListing, OcrPlanStatus, OcrRecognition, OcrRecognizerSpec, OcrRegistry, OcrScript,
+    OcrService, OcrSettings, OcrTile, OcrUseOutcome, PageOcrDecision, PpOcrBackend,
+    builtin_ocr_plans, crop_doc_region, determine_plan_status, download_and_install_plan,
+    download_and_install_plan_cancellable, filter_spans_by_confidence, format_size,
+    map_region_spans_to_doc_space, merge_line_boxes, page_ocr_decision, parse_character_dict,
+    parse_character_dict_with_format, pixel_box_to_doc_rect, plan_directory, plan_ocr_tiles,
 };
 pub use page::PageCursor;
 pub use pdf_text::{
